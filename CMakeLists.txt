@@ -22,6 +22,30 @@ else()
     endif()
 endif()
 
+# aarch64: the SDOT kernels (src/eif_bert_dotprod.c) are the only file built with +dotprod; the rest stays at the
+# default -march and picks them at runtime (arm_has_dotprod()). Without compiler support they fall back to NEON.
+set(BITLLM_DOTPROD_SOURCES "")
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag("-march=armv8.2-a+dotprod" BITLLM_HAVE_DOTPROD_FLAG)
+    if(BITLLM_HAVE_DOTPROD_FLAG)
+        set(BITLLM_DOTPROD_SOURCES src/eif_bert_dotprod.c src/eif_dotprod_gemv.c)
+        set_source_files_properties(${BITLLM_DOTPROD_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
+        add_compile_definitions(EIF_HAVE_DOTPROD_TU=1)
+    endif()
+endif()
+
+# Same scheme for the SigLIP SMMLA kernel (src/eif_siglip_i8mm.c, armv8.6 i8mm, checked via HWCAP2_I8MM).
+set(BITLLM_I8MM_SOURCES "")
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    check_c_compiler_flag("-march=armv8.2-a+i8mm" BITLLM_HAVE_I8MM_FLAG)
+    if(BITLLM_HAVE_I8MM_FLAG)
+        set(BITLLM_I8MM_SOURCES src/eif_siglip_i8mm.c)
+        set_source_files_properties(src/eif_siglip_i8mm.c PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+i8mm")
+        add_compile_definitions(EIF_HAVE_I8MM_TU=1)
+    endif()
+endif()
+
 # OpenMP support for parallel inference
 find_package(OpenMP)
 if(OpenMP_C_FOUND)
@@ -53,6 +77,8 @@ set(BITLLM_SOURCES
     src/eif_quantize_bitnet.c
     src/eif_bert.c
     src/eif_bert_kernels.c
+    ${BITLLM_DOTPROD_SOURCES}
+    ${BITLLM_I8MM_SOURCES}
     src/eif_bert_gemma.c
     src/eif_bert_modern.c
     src/eif_bert_gpu.c

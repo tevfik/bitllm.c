@@ -53,26 +53,88 @@ static inline int32_t hsum_epi32_8(__m256i x)
 #endif
 
 #if defined(EIF_ARCH_ARM64)
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC push_options
-#pragma GCC target("+dotprod")
+/* The SDOT (dotprod) kernels live in their own translation unit, eif_bert_dotprod.c, which CMake compiles with
+ * -march=armv8.2-a+dotprod and defines EIF_HAVE_DOTPROD_TU for. Every other file stays at the default armv8-a
+ * (GCC < 12 cannot use <arm_neon.h> intrinsics under a target attribute or pragma). The _dp entry points must be
+ * reached only after arm_has_dotprod() returned 1; a CPU without dotprod runs the plain-NEON _base variants. */
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1 << 20)
 #endif
-static inline int32_t arm_dot32(const int8_t *wb, const int8_t *xb)
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
+
+static inline int arm_has_dotprod(void)
 {
-    int32x4_t vacc = vdupq_n_s32(0);
-    vacc = vdotq_s32(vacc, vld1q_s8(wb), vld1q_s8(xb));
-    vacc = vdotq_s32(vacc, vld1q_s8(wb + 16), vld1q_s8(xb + 16));
-    return vaddvq_s32(vacc);
+#if !defined(EIF_HAVE_DOTPROD_TU)
+    return 0;
+#elif defined(__APPLE__)
+    return 1; /* every Apple Silicon core (M1 and later) implements dotprod */
+#elif defined(__linux__)
+    static int cached = -1;
+    if (cached < 0) cached = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) ? 1 : 0;
+    return cached;
+#elif defined(_WIN32)
+    return IsProcessorFeaturePresent(43 /* PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE */) ? 1 : 0;
+#else
+    return 0;
+#endif
 }
-/* Same dot product, left as 4 partial sums so callers reduce once per row instead of once per block. */
-static inline int32x4_t arm_dot32_v(const int8_t *wb, const int8_t *xb)
+
+/* Baseline NEON (no dotprod): 32 int8 products as four 8-wide widening multiplies, accumulated into 4 int32 lanes. */
+static inline int32x4_t arm_dot32_v_base(const int8_t *wb, const int8_t *xb)
 {
-    int32x4_t vacc = vdupq_n_s32(0);
-    vacc = vdotq_s32(vacc, vld1q_s8(wb), vld1q_s8(xb));
-    return vdotq_s32(vacc, vld1q_s8(wb + 16), vld1q_s8(xb + 16));
+    int8x16_t w0 = vld1q_s8(wb), w1 = vld1q_s8(wb + 16), x0 = vld1q_s8(xb), x1 = vld1q_s8(xb + 16);
+    int32x4_t acc = vdupq_n_s32(0);
+    acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(w0), vget_low_s8(x0)));
+    acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(w0), vget_high_s8(x0)));
+    acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(w1), vget_low_s8(x1)));
+    acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(w1), vget_high_s8(x1)));
+    return acc;
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC pop_options
+
+/* Per-row block loops of the GGUF int8 GEMM (34-byte blocks: fp16 scale + 32 int8), instantiated once with the
+ * plain-NEON dot (eif_bert_kernels.c) and once with SDOT (eif_bert_dotprod.c). Same accumulation order. */
+#define EIF_ARM_ROW_KERNELS(LINKAGE, ROW4, ROW1, DOT_V)                                                               \
+    LINKAGE void ROW4(const uint8_t *w_row, int nblk, const int8_t *xq0, const int8_t *xq1,       \
+                                         const int8_t *xq2, const int8_t *xq3, const float *xs0, const float *xs1,   \
+                                         const float *xs2, const float *xs3, float32x4_t *va0, float32x4_t *va1,     \
+                                         float32x4_t *va2, float32x4_t *va3)                                         \
+    {                                                                                                                \
+        for (int b_idx = 0; b_idx < nblk; b_idx++) {                                                                 \
+            const uint8_t *blk = w_row + (size_t)b_idx * 34;                                                         \
+            float w_scale = fp16_to_fp32(*(const uint16_t *)blk);                                                    \
+            const int8_t *wb = (const int8_t *)(blk + 2);                                                            \
+            size_t off = (size_t)b_idx * 32;                                                                         \
+            *va0 = vfmaq_n_f32(*va0, vcvtq_f32_s32(DOT_V(wb, xq0 + off)), w_scale * xs0[b_idx]);                     \
+            *va1 = vfmaq_n_f32(*va1, vcvtq_f32_s32(DOT_V(wb, xq1 + off)), w_scale * xs1[b_idx]);                     \
+            *va2 = vfmaq_n_f32(*va2, vcvtq_f32_s32(DOT_V(wb, xq2 + off)), w_scale * xs2[b_idx]);                     \
+            *va3 = vfmaq_n_f32(*va3, vcvtq_f32_s32(DOT_V(wb, xq3 + off)), w_scale * xs3[b_idx]);                     \
+        }                                                                                                            \
+    }                                                                                                                \
+    LINKAGE float ROW1(const uint8_t *w_row, int nblk, const int8_t *xqt, const float *xst)       \
+    {                                                                                                                \
+        float acc = 0.0f;                                                                                            \
+        for (int b_idx = 0; b_idx < nblk; b_idx++) {                                                                 \
+            const uint8_t *blk = w_row + (size_t)b_idx * 34;                                                         \
+            float w_scale = fp16_to_fp32(*(const uint16_t *)blk);                                                    \
+            const int8_t *wb = (const int8_t *)(blk + 2);                                                            \
+            int32_t sum_int = vaddvq_s32(DOT_V(wb, xqt + (size_t)b_idx * 32));                                       \
+            acc += (float)sum_int * (w_scale * xst[b_idx]);                                                          \
+        }                                                                                                            \
+        return acc;                                                                                                  \
+    }
+
+#if defined(EIF_HAVE_DOTPROD_TU)
+void bert_arm_row4_dp(const uint8_t *w_row, int nblk, const int8_t *xq0, const int8_t *xq1, const int8_t *xq2,
+                      const int8_t *xq3, const float *xs0, const float *xs1, const float *xs2, const float *xs3,
+                      float32x4_t *va0, float32x4_t *va1, float32x4_t *va2, float32x4_t *va3);
+float bert_arm_row1_dp(const uint8_t *w_row, int nblk, const int8_t *xqt, const float *xst);
+#else
+#define bert_arm_row4_dp arm_row4_base
+#define bert_arm_row1_dp arm_row1_base
 #endif
 #endif
 

@@ -975,6 +975,10 @@ static void bert_gemm_f32(
     }
 }
 
+#if defined(EIF_ARCH_ARM64)
+EIF_ARM_ROW_KERNELS(static, arm_row4_base, arm_row1_base, arm_dot32_v_base)
+#endif
+
 /* Hardware-Accelerated INT8 Dot-Product GEMM with 4-Token Unroll & Cache Tiling */
 static void bert_gemm_int8_gguf(
     float *Y,               /* Output: [T, rows] */
@@ -1031,6 +1035,9 @@ static void bert_gemm_int8_gguf(
 #else
     int gemm_th = 1;
 #endif
+#if defined(EIF_ARCH_ARM64)
+    const int use_dp = arm_has_dotprod();
+#endif
 #pragma omp parallel for schedule(dynamic, 1) if((int64_t)rows * cols >= 4096) num_threads(gemm_th)
     for (int r_tile = 0; r_tile < rows; r_tile += TILE_R) {
         int r_end = (r_tile + TILE_R <= rows) ? r_tile + TILE_R : rows;
@@ -1055,18 +1062,20 @@ static void bert_gemm_int8_gguf(
                 float32x4_t va0 = vdupq_n_f32(0.0f), va1 = va0, va2 = va0, va3 = va0;
 #endif
 
+#if defined(EIF_ARCH_ARM64)
+                if (use_dp) {
+                    bert_arm_row4_dp(w_row, blocks_per_row, xq0, xq1, xq2, xq3, xs0, xs1, xs2, xs3, &va0, &va1, &va2, &va3);
+                } else {
+                    arm_row4_base(w_row, blocks_per_row, xq0, xq1, xq2, xq3, xs0, xs1, xs2, xs3, &va0, &va1, &va2, &va3);
+                }
+#else
                 for (int b_idx = 0; b_idx < blocks_per_row; b_idx++) {
                     const uint8_t *blk = w_row + (size_t)b_idx * 34;
                     float w_scale = fp16_to_fp32(*(const uint16_t *)blk);
                     const int8_t *wb = (const int8_t *)(blk + 2);
                     size_t off = (size_t)b_idx * 32;
 
-#if defined(EIF_ARCH_ARM64)
-                    va0 = vfmaq_n_f32(va0, vcvtq_f32_s32(arm_dot32_v(wb, xq0 + off)), w_scale * xs0[b_idx]);
-                    va1 = vfmaq_n_f32(va1, vcvtq_f32_s32(arm_dot32_v(wb, xq1 + off)), w_scale * xs1[b_idx]);
-                    va2 = vfmaq_n_f32(va2, vcvtq_f32_s32(arm_dot32_v(wb, xq2 + off)), w_scale * xs2[b_idx]);
-                    va3 = vfmaq_n_f32(va3, vcvtq_f32_s32(arm_dot32_v(wb, xq3 + off)), w_scale * xs3[b_idx]);
-#elif defined(EIF_ARCH_X86_64)
+#if defined(EIF_ARCH_X86_64)
                     __m128i w_raw0 = _mm_loadu_si128((const __m128i *)wb);
                     __m128i w_raw1 = _mm_loadu_si128((const __m128i *)(wb + 16));
                     __m256i w16_0 = _mm256_cvtepi8_epi16(w_raw0);
@@ -1100,6 +1109,7 @@ static void bert_gemm_int8_gguf(
                     acc3 += (float)s3 * (w_scale * xs3[b_idx]);
 #endif
                 }
+#endif
 #if defined(EIF_ARCH_ARM64)
                 acc0 = vaddvq_f32(va0); acc1 = vaddvq_f32(va1); acc2 = vaddvq_f32(va2); acc3 = vaddvq_f32(va3);
 #endif
@@ -1115,15 +1125,16 @@ static void bert_gemm_int8_gguf(
                 const float *xst = xs + (size_t)t * blocks_per_row;
                 float acc = 0.0f;
 
+#if defined(EIF_ARCH_ARM64)
+                acc = use_dp ? bert_arm_row1_dp(w_row, blocks_per_row, xqt, xst) : arm_row1_base(w_row, blocks_per_row, xqt, xst);
+#else
                 for (int b_idx = 0; b_idx < blocks_per_row; b_idx++) {
                     const uint8_t *blk = w_row + (size_t)b_idx * 34;
                     float w_scale = fp16_to_fp32(*(const uint16_t *)blk);
                     const int8_t *wb = (const int8_t *)(blk + 2);
                     const int8_t *xb = xqt + b_idx * 32;
 
-#if defined(EIF_ARCH_ARM64)
-                    int32_t sum_int = arm_dot32(wb, xb);
-#elif defined(EIF_ARCH_X86_64)
+#if defined(EIF_ARCH_X86_64)
                     __m128i w_raw0 = _mm_loadu_si128((const __m128i *)wb);
                     __m128i w_raw1 = _mm_loadu_si128((const __m128i *)(wb + 16));
                     __m128i x_raw0 = _mm_loadu_si128((const __m128i *)xb);
@@ -1145,6 +1156,7 @@ static void bert_gemm_int8_gguf(
 #endif
                     acc += (float)sum_int * (w_scale * xst[b_idx]);
                 }
+#endif
                 Y[t * rows + r] = acc + b;
             }
         }
