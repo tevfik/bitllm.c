@@ -103,16 +103,18 @@ static inline int32x4_t arm_dot32_v_base(const int8_t *wb, const int8_t *xb)
                                          const float *xs2, const float *xs3, float32x4_t *va0, float32x4_t *va1,     \
                                          float32x4_t *va2, float32x4_t *va3)                                         \
     {                                                                                                                \
+        float32x4_t a0 = *va0, a1 = *va1, a2 = *va2, a3 = *va3; /* locals: the stores through va* may alias xs* */   \
         for (int b_idx = 0; b_idx < nblk; b_idx++) {                                                                 \
             const uint8_t *blk = w_row + (size_t)b_idx * 34;                                                         \
             float w_scale = fp16_to_fp32(*(const uint16_t *)blk);                                                    \
             const int8_t *wb = (const int8_t *)(blk + 2);                                                            \
             size_t off = (size_t)b_idx * 32;                                                                         \
-            *va0 = vfmaq_n_f32(*va0, vcvtq_f32_s32(DOT_V(wb, xq0 + off)), w_scale * xs0[b_idx]);                     \
-            *va1 = vfmaq_n_f32(*va1, vcvtq_f32_s32(DOT_V(wb, xq1 + off)), w_scale * xs1[b_idx]);                     \
-            *va2 = vfmaq_n_f32(*va2, vcvtq_f32_s32(DOT_V(wb, xq2 + off)), w_scale * xs2[b_idx]);                     \
-            *va3 = vfmaq_n_f32(*va3, vcvtq_f32_s32(DOT_V(wb, xq3 + off)), w_scale * xs3[b_idx]);                     \
+            a0 = vfmaq_n_f32(a0, vcvtq_f32_s32(DOT_V(wb, xq0 + off)), w_scale * xs0[b_idx]);                         \
+            a1 = vfmaq_n_f32(a1, vcvtq_f32_s32(DOT_V(wb, xq1 + off)), w_scale * xs1[b_idx]);                         \
+            a2 = vfmaq_n_f32(a2, vcvtq_f32_s32(DOT_V(wb, xq2 + off)), w_scale * xs2[b_idx]);                         \
+            a3 = vfmaq_n_f32(a3, vcvtq_f32_s32(DOT_V(wb, xq3 + off)), w_scale * xs3[b_idx]);                         \
         }                                                                                                            \
+        *va0 = a0; *va1 = a1; *va2 = a2; *va3 = a3;                                                                  \
     }                                                                                                                \
     LINKAGE float ROW1(const uint8_t *w_row, int nblk, const int8_t *xqt, const float *xst)       \
     {                                                                                                                \
