@@ -134,6 +134,9 @@ typedef struct {
     const float **pre_ffn_norm_w;     /**< blk.N.ffn_norm.weight (pre-FFN) */
     const float **post_ffw_norm_w;    /**< blk.N.post_ffw_norm.weight (FFN output, before residual) */
     const float  *output_norm_w;      /**< output_norm.weight (final) */
+    const void   *dense_2_w;          /**< dense_2.weight [dim_dense x dim] (gemma-embedding 300m, after pooling; NULL when absent) */
+    const void   *dense_3_w;          /**< dense_3.weight [dim x dim_dense] (applied after dense_2, no activation) */
+    int           dense_dim;          /**< dense hidden width (3072) */
 
     /* gemma-embedding2 (EmbeddingGemma-2): per-layer embeddings (PLE) +
      * per-layer head config + final output projection. */

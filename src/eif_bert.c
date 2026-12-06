@@ -736,6 +736,31 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         memset(bert->weights.q_norm_b, 0, (size_t)n_layers * sizeof(float *));
         memset(bert->weights.k_norm_b, 0, (size_t)n_layers * sizeof(float *));
 
+        /* EmbeddingGemma-300m: the two sentence-transformers Dense layers (768->3072->768, no
+         * activation) that run after mean pooling. llama.cpp applies them when the GGUF carries them;
+         * without them the vectors live in a different space (cosine ~0.3 to llama.cpp). */
+        {
+            uint32_t t2 = 0, t3 = 0;
+            const void *d2 = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "dense_2.weight", &t2);
+            const void *d3 = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "dense_3.weight", &t3);
+            if (d2 || d3) {
+                uint32_t want = bert->config.qtype == 2 ? 8u : 0u;
+                int d2_out = 0;
+                for (int i = 0; i < (int)n_tensors; i++)
+                    if (strcmp(tdescs[i].name, "dense_2.weight") == 0) d2_out = (int)tdescs[i].ne[1];
+                if (!d2 || !d3 || t2 != want || t3 != want || d2_out <= 0 ||
+                    bert->config.n_embd_per_layer > 0) {
+                    fprintf(stderr, "eif_bert: gemma-embedding dense_2/dense_3 heads unsupported "
+                                    "(need both, same type as the backbone)\n");
+                    free(tdescs);
+                    return -10;
+                }
+                bert->weights.dense_2_w = d2;
+                bert->weights.dense_3_w = d3;
+                bert->weights.dense_dim = d2_out;
+            }
+        }
+
         /* gemma-embedding2 (EmbeddingGemma-2): per-layer embeddings (PLE),
          * per-layer GQA head dims derived from tensor shapes, final output
          * projection. Reference: llama.cpp PR #30054 (models/gemma-embedding2.cpp). */

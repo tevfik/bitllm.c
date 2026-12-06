@@ -274,11 +274,21 @@ int eif_bert_embed_gemma(eif_bert_t *bert, const char *text, float *out_embeddin
         for (int d = 0; d < dim; d++) out_embedding[d] += x_t[d];
     }
     float inv_T = 1.0f / (float)T;
-    float ss = 0.0f;
-    for (int d = 0; d < dim; d++) {
-        out_embedding[d] *= inv_T;
-        ss += out_embedding[d] * out_embedding[d];
+    for (int d = 0; d < dim; d++) out_embedding[d] *= inv_T;
+    /* sentence-transformers Dense head (768 -> 3072 -> 768, identity activation) after pooling,
+     * exactly like llama.cpp's dense_2/dense_3; skipped for GGUFs that do not carry it. */
+    if (bert->weights.dense_2_w && bert->weights.dense_3_w && bert->weights.dense_dim > 0) {
+        int dd = bert->weights.dense_dim;
+        float *hid = (float *)malloc((size_t)dd * sizeof(float));
+        float *res = (float *)malloc((size_t)dim * sizeof(float));
+        if (!hid || !res) { free(hid); free(res); free(tokens); return -1; }
+        bert_gemm(hid, bert->weights.dense_2_w, NULL, out_embedding, NULL, 1, dd, dim, qtype);
+        bert_gemm(res, bert->weights.dense_3_w, NULL, hid, NULL, 1, dim, dd, qtype);
+        memcpy(out_embedding, res, (size_t)dim * sizeof(float));
+        free(hid); free(res);
     }
+    float ss = 0.0f;
+    for (int d = 0; d < dim; d++) ss += out_embedding[d] * out_embedding[d];
     /* L2-normalize: same contract as llama.cpp's llama-embedding (unit vectors) */
     float inv_norm = ss > 1e-24f ? 1.0f / sqrtf(ss) : 0.0f;
     for (int d = 0; d < dim; d++) out_embedding[d] *= inv_norm;
