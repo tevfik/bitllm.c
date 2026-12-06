@@ -738,26 +738,52 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
 
         /* EmbeddingGemma-300m: the two sentence-transformers Dense layers (768->3072->768, no
          * activation) that run after mean pooling. llama.cpp applies them when the GGUF carries them;
-         * without them the vectors live in a different space (cosine ~0.3 to llama.cpp). */
+         * without them the vectors live in a different space (cosine ~0 to llama.cpp). */
         {
-            uint32_t t2 = 0, t3 = 0;
+            uint32_t t2 = 0, t3 = 0, tb2 = 0, tb3 = 0;
             const void *d2 = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "dense_2.weight", &t2);
             const void *d3 = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "dense_3.weight", &t3);
-            if (d2 || d3) {
+            const void *b2 = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "dense_2.bias", &tb2);
+            const void *b3 = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "dense_3.bias", &tb3);
+            if (d2 || d3 || b2 || b3) {
                 uint32_t want = bert->config.qtype == 2 ? 8u : 0u;
-                int d2_out = 0;
-                for (int i = 0; i < (int)n_tensors; i++)
-                    if (strcmp(tdescs[i].name, "dense_2.weight") == 0) d2_out = (int)tdescs[i].ne[1];
-                if (!d2 || !d3 || t2 != want || t3 != want || d2_out <= 0 ||
-                    bert->config.n_embd_per_layer > 0) {
-                    fprintf(stderr, "eif_bert: gemma-embedding dense_2/dense_3 heads unsupported "
-                                    "(need both, same type as the backbone)\n");
+                int64_t n2[2] = {0, 0}, n3[2] = {0, 0};
+                int nd2 = 0, nd3 = 0;
+                int64_t nb2 = 0, nb3 = 0;
+                for (int i = 0; i < (int)n_tensors; i++) {
+                    if (strcmp(tdescs[i].name, "dense_2.weight") == 0) { nd2 = tdescs[i].n_dims; n2[0] = (int64_t)tdescs[i].ne[0]; n2[1] = (int64_t)tdescs[i].ne[1]; }
+                    if (strcmp(tdescs[i].name, "dense_3.weight") == 0) { nd3 = tdescs[i].n_dims; n3[0] = (int64_t)tdescs[i].ne[0]; n3[1] = (int64_t)tdescs[i].ne[1]; }
+                    if (strcmp(tdescs[i].name, "dense_2.bias") == 0) nb2 = (int64_t)tdescs[i].ne[0];
+                    if (strcmp(tdescs[i].name, "dense_3.bias") == 0) nb3 = (int64_t)tdescs[i].ne[0];
+                }
+                int64_t dd = n2[1];
+                if (!d2 || !d3 || t2 != want || t3 != want) {
+                    fprintf(stderr, "eif_bert: gemma-embedding dense_2/dense_3 heads unsupported: need both, "
+                                    "of the backbone's weight type %u (dense_2 %s type %u, dense_3 %s type %u)\n",
+                            want, d2 ? "has" : "missing,", t2, d3 ? "has" : "missing,", t3);
+                    free(tdescs);
+                    return -10;
+                }
+                /* llama.cpp asserts dense_2_feat_in == n_embd and dense_3_feat_out == n_embd; a different
+                 * shape would make the GEMM read past the tensor. Q8_0 rows are whole 32-blocks. */
+                if (nd2 != 2 || nd3 != 2 || n2[0] != dim || dd <= 0 || n3[0] != dd || n3[1] != dim ||
+                    (want == 8u && (dd % 32) != 0) || bert->config.n_embd_per_layer > 0) {
+                    fprintf(stderr, "eif_bert: gemma-embedding dense head has the wrong shape: dense_2 [%lld x %lld], "
+                                    "dense_3 [%lld x %lld], expected [%d x N] and [N x %d]\n",
+                            (long long)n2[0], (long long)n2[1], (long long)n3[0], (long long)n3[1], dim, dim);
+                    free(tdescs);
+                    return -10;
+                }
+                if ((b2 && (tb2 != 0 || nb2 != dd)) || (b3 && (tb3 != 0 || nb3 != dim))) {
+                    fprintf(stderr, "eif_bert: gemma-embedding dense bias must be an F32 vector of the layer's output width\n");
                     free(tdescs);
                     return -10;
                 }
                 bert->weights.dense_2_w = d2;
                 bert->weights.dense_3_w = d3;
-                bert->weights.dense_dim = d2_out;
+                bert->weights.dense_2_b = (const float *)b2;
+                bert->weights.dense_3_b = (const float *)b3;
+                bert->weights.dense_dim = (int)dd;
             }
         }
 

@@ -75,6 +75,14 @@ static int run_model(const char *models, const char *ref_path, const char *stem)
     char gguf[1024];
     snprintf(gguf, sizeof(gguf), "%s/%s.gguf", models, stem);
     FILE *g = fopen(gguf, "rb");
+    if (!g) {
+        /* the canonical file of this model is named embeddinggemma-300M-Q8_0.gguf (capital M) */
+        const char *m = strstr(stem, "-300m-");
+        if (m) {
+            snprintf(gguf, sizeof(gguf), "%s/%.*s-300M-%s.gguf", models, (int)(m - stem), stem, m + 6);
+            g = fopen(gguf, "rb");
+        }
+    }
     if (!g) return 0;
     fclose(g);
 

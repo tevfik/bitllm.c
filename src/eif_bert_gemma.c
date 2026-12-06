@@ -279,13 +279,13 @@ int eif_bert_embed_gemma(eif_bert_t *bert, const char *text, float *out_embeddin
      * exactly like llama.cpp's dense_2/dense_3; skipped for GGUFs that do not carry it. */
     if (bert->weights.dense_2_w && bert->weights.dense_3_w && bert->weights.dense_dim > 0) {
         int dd = bert->weights.dense_dim;
-        float *hid = (float *)malloc((size_t)dd * sizeof(float));
-        float *res = (float *)malloc((size_t)dim * sizeof(float));
-        if (!hid || !res) { free(hid); free(res); free(tokens); return -1; }
-        bert_gemm(hid, bert->weights.dense_2_w, NULL, out_embedding, NULL, 1, dd, dim, qtype);
-        bert_gemm(res, bert->weights.dense_3_w, NULL, hid, NULL, 1, dim, dd, qtype);
+        float *hid = (float *)malloc((size_t)(dd + dim) * sizeof(float));
+        if (!hid) { free(tokens); return -1; }
+        float *res = hid + dd;
+        bert_gemm(hid, bert->weights.dense_2_w, NULL, out_embedding, bert->weights.dense_2_b, 1, dd, dim, qtype);
+        bert_gemm(res, bert->weights.dense_3_w, NULL, hid, bert->weights.dense_3_b, 1, dim, dd, qtype);
         memcpy(out_embedding, res, (size_t)dim * sizeof(float));
-        free(hid); free(res);
+        free(hid);
     }
     float ss = 0.0f;
     for (int d = 0; d < dim; d++) ss += out_embedding[d] * out_embedding[d];

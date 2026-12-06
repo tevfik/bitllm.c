@@ -57,3 +57,8 @@ else:
             long = run(exe, p, [LONG], ["-c", "4096", "-b", "4096", "-ub", "4096"])
             if short:
                 write(out, name, short, long)
+
+# embeddinggemma-300m-Q8_0.ref (with the Dense head, 2026-12) was written from a llama-server, not llama-embedding:
+#   llama-server -m embeddinggemma-300M-Q8_0.gguf --embedding --pooling mean -ngl 0 -c 8192 -ub 2048
+#   POST /v1/embeddings {"input": <text>} for every SHORT[] text and LONG (these vectors are L2-normalised),
+#   then write(out_dir, name, short, long) above. llama.cpp must be new enough to apply dense_2/dense_3.

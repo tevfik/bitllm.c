@@ -136,6 +136,8 @@ typedef struct {
     const float  *output_norm_w;      /**< output_norm.weight (final) */
     const void   *dense_2_w;          /**< dense_2.weight [dim_dense x dim] (gemma-embedding 300m, after pooling; NULL when absent) */
     const void   *dense_3_w;          /**< dense_3.weight [dim x dim_dense] (applied after dense_2, no activation) */
+    const float  *dense_2_b;          /**< optional dense_2.bias [dense_dim] (F32) */
+    const float  *dense_3_b;          /**< optional dense_3.bias [dim] (F32) */
     int           dense_dim;          /**< dense hidden width (3072) */
 
     /* gemma-embedding2 (EmbeddingGemma-2): per-layer embeddings (PLE) +

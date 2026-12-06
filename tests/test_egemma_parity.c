@@ -31,7 +31,7 @@ static char *read_line(FILE *f)
     char *buf = malloc(cap);
     int c;
     while ((c = fgetc(f)) != EOF && c != '\n') {
-        if (n + 1 >= cap) buf = realloc(buf, cap *= 2);
+        if (n + 1 >= cap) { char *nb = realloc(buf, cap * 2); if (!nb) { free(buf); return NULL; } buf = nb; cap *= 2; }
         buf[n++] = (char)c;
     }
     if (c == EOF && n == 0) { free(buf); return NULL; }
