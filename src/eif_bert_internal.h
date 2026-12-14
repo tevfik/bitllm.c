@@ -83,9 +83,18 @@ static inline int arm_has_dotprod(void)
 #endif
 }
 
-/* Baseline NEON (no dotprod): 32 int8 products as four 8-wide widening multiplies, accumulated into 4 int32 lanes. */
+/* 32 int8 products accumulated into 4 int32 lanes.
+ * When the translation unit is compiled with +dotprod (__ARM_FEATURE_DOTPROD),
+ * use SDOT directly so the static inline _base row kernels stay inline in the
+ * GEMM without out-of-line call overhead (same lanes and accumulation order as
+ * eif_bert_dotprod.c). Otherwise use baseline NEON widening multiplies. */
 static inline int32x4_t arm_dot32_v_base(const int8_t *wb, const int8_t *xb)
 {
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc = vdupq_n_s32(0);
+    acc = vdotq_s32(acc, vld1q_s8(wb), vld1q_s8(xb));
+    return vdotq_s32(acc, vld1q_s8(wb + 16), vld1q_s8(xb + 16));
+#else
     int8x16_t w0 = vld1q_s8(wb), w1 = vld1q_s8(wb + 16), x0 = vld1q_s8(xb), x1 = vld1q_s8(xb + 16);
     int32x4_t acc = vdupq_n_s32(0);
     acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(w0), vget_low_s8(x0)));
@@ -93,6 +102,7 @@ static inline int32x4_t arm_dot32_v_base(const int8_t *wb, const int8_t *xb)
     acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(w1), vget_low_s8(x1)));
     acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(w1), vget_high_s8(x1)));
     return acc;
+#endif
 }
 
 /* Per-row block loops of the GGUF int8 GEMM (34-byte blocks: fp16 scale + 32 int8), instantiated once with the

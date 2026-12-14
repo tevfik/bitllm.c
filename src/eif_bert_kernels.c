@@ -1035,7 +1035,7 @@ static void bert_gemm_int8_gguf(
 #else
     int gemm_th = 1;
 #endif
-#if defined(EIF_ARCH_ARM64)
+#if defined(EIF_ARCH_ARM64) && !defined(__ARM_FEATURE_DOTPROD)
     const int use_dp = arm_has_dotprod();
 #endif
 #pragma omp parallel for schedule(dynamic, 1) if((int64_t)rows * cols >= 4096) num_threads(gemm_th)
@@ -1063,11 +1063,15 @@ static void bert_gemm_int8_gguf(
 #endif
 
 #if defined(EIF_ARCH_ARM64)
+#if defined(__ARM_FEATURE_DOTPROD)
+                arm_row4_base(w_row, blocks_per_row, xq0, xq1, xq2, xq3, xs0, xs1, xs2, xs3, &va0, &va1, &va2, &va3);
+#else
                 if (use_dp) {
                     bert_arm_row4_dp(w_row, blocks_per_row, xq0, xq1, xq2, xq3, xs0, xs1, xs2, xs3, &va0, &va1, &va2, &va3);
                 } else {
                     arm_row4_base(w_row, blocks_per_row, xq0, xq1, xq2, xq3, xs0, xs1, xs2, xs3, &va0, &va1, &va2, &va3);
                 }
+#endif
 #else
                 for (int b_idx = 0; b_idx < blocks_per_row; b_idx++) {
                     const uint8_t *blk = w_row + (size_t)b_idx * 34;
@@ -1126,7 +1130,11 @@ static void bert_gemm_int8_gguf(
                 float acc = 0.0f;
 
 #if defined(EIF_ARCH_ARM64)
+#if defined(__ARM_FEATURE_DOTPROD)
+                acc = arm_row1_base(w_row, blocks_per_row, xqt, xst);
+#else
                 acc = use_dp ? bert_arm_row1_dp(w_row, blocks_per_row, xqt, xst) : arm_row1_base(w_row, blocks_per_row, xqt, xst);
+#endif
 #else
                 for (int b_idx = 0; b_idx < blocks_per_row; b_idx++) {
                     const uint8_t *blk = w_row + (size_t)b_idx * 34;
