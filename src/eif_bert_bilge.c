@@ -52,6 +52,8 @@ static inline int32_t bilge_hsum_i32(__m256i v)
     return _mm_cvtsi128_si32(s);
 }
 
+#endif /* EIF_ARCH_X86_64 */
+
 /* expand one packed +/-1 row into int8 bytes once per row; returns popcount */
 static inline int bilge_expand_row(const uint32_t *w, int nw, int8_t *out)
 {
@@ -68,6 +70,7 @@ static inline int bilge_expand_row(const uint32_t *w, int nw, int8_t *out)
     return ones;
 }
 
+#if defined(EIF_ARCH_X86_64)
 __attribute__((target("avx2,fma,avxvnni")))
 static int32_t bilge_dot_exp_vnni(const int8_t *w, const uint8_t *xq, int nw)
 {
