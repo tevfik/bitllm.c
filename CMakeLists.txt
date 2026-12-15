@@ -77,6 +77,8 @@ set(BITLLM_SOURCES
     src/eif_quantize_bitnet.c
     src/eif_bert.c
     src/eif_bert_kernels.c
+    src/eif_bert_bilge.c
+    src/eif_bilge_gpu.c
     ${BITLLM_DOTPROD_SOURCES}
     ${BITLLM_I8MM_SOURCES}
     src/eif_bert_gemma.c

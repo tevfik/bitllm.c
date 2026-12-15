@@ -1,0 +1,26 @@
+#version 450
+/* mean pool over T tokens then L2 normalize; one workgroup, dim arbitrary (8 elements/thread at dim=2048) */
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 4) buffer C { float c[]; };
+layout(push_constant) uniform PC { uint T, dim; } pc;
+shared float red[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float ssq = 0.0;
+    for (uint d = tid; d < pc.dim; d += 256u) {
+        float s = 0.0;
+        for (uint t = 0u; t < pc.T; t++) s += a[t * pc.dim + d];
+        float m = s / float(pc.T);
+        c[d] = m;
+        ssq += m * m;
+    }
+    red[tid] = ssq;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = 1.0 / sqrt(max(red[0], 1e-24));
+    for (uint d = tid; d < pc.dim; d += 256u) c[d] = c[d] * inv;
+}

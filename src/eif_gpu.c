@@ -394,9 +394,16 @@ static bool vk_create_pipelines(vk_state_t *s)
         [EIF_GPU_K_ATTENTION] = {eif_spv_attention, sizeof(eif_spv_attention)},
         [EIF_GPU_K_GEMM_Q8B] = {eif_spv_gemm_q8b, sizeof(eif_spv_gemm_q8b)},
         [EIF_GPU_K_GEMM_Q8B_BIG] = {eif_spv_gemm_q8b_big, sizeof(eif_spv_gemm_q8b_big)},
+        [EIF_GPU_K_BILGE_SCALE] = {eif_spv_bilge_scale, sizeof(eif_spv_bilge_scale)},
+        [EIF_GPU_K_BILGE_NQ] = {eif_spv_bilge_nq, sizeof(eif_spv_bilge_nq)},
+        [EIF_GPU_K_BILGE_RMSNORM] = {eif_spv_bilge_rmsnorm, sizeof(eif_spv_bilge_rmsnorm)},
+        [EIF_GPU_K_BILGE_ROPE] = {eif_spv_bilge_rope, sizeof(eif_spv_bilge_rope)},
+        [EIF_GPU_K_BILGE_ATTN] = {eif_spv_bilge_attn, sizeof(eif_spv_bilge_attn)},
+        [EIF_GPU_K_BILGE_SILU_MUL] = {eif_spv_bilge_silu_mul, sizeof(eif_spv_bilge_silu_mul)},
+        [EIF_GPU_K_BILGE_POOL_NORM] = {eif_spv_bilge_pool_norm, sizeof(eif_spv_bilge_pool_norm)},
     };
     /* optional kernels: shared memory need, and attention also needs 8-lane-aligned subgroup shuffles */
-    static const uint32_t shared_bytes[EIF_GPU_K_COUNT] = { [EIF_GPU_K_ATTENTION] = 44 * 1024 };
+    static const uint32_t shared_bytes[EIF_GPU_K_COUNT] = { [EIF_GPU_K_ATTENTION] = 44 * 1024, [EIF_GPU_K_BILGE_NQ] = 8 * 1024 };
     VkDescriptorSetLayoutBinding b[EIF_VK_NBIND];
     for (int i = 0; i < EIF_VK_NBIND; i++) {
         b[i].binding = (uint32_t)i;

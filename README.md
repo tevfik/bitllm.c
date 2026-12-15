@@ -159,6 +159,31 @@ multilingual, jina/alibi, gemma) offload only their Q8_0 GEMMs; the rest of thei
 - Not thread-safe (one forward pass at a time); the variable is read at model load, so models loaded without it stay on the CPU.
 - A CMake cache from before this feature may have `BITLLM_ENABLE_VULKAN=OFF`: configure with `-DBITLLM_ENABLE_VULKAN=ON`.
 
+### 6. Bilge / NanoQuant low-rank Llama encoders (CPU + Vulkan)
+
+Bilge-embedding-1B (NanoQuant 1-bit: two low-rank binary matrices `V`/`U` + `scale_pre`/`scale_post`
+per linear, q4g128 token embedding, `bilge` pre-tokenizer) runs on the CPU (AVX2 int8/VNNI) or on
+any Vulkan compute device (`BITLLM_GPU=1`, or `BITLLM_BILGE_GPU=1` for this path only):
+
+```bash
+# CPU (no GPU needed; 292 MB mmap)
+bitllm-run Bilge-embedding-1B-NanoQuant-1bit.gguf --embed "sorgu metni"
+
+# Vulkan GPU (runtime-loaded libvulkan, falls back to CPU on any failure; T <= 1024)
+BITLLM_GPU=1 bitllm-run Bilge-embedding-1B-NanoQuant-1bit.gguf --embed "sorgu metni"
+```
+
+- GPU path keeps packed weights in one storage buffer plus token activations; measured on RTX 4090
+  Laptop: 139 MiB VRAM, ~32 ms/query, ~100 ms/116-token document (CPU VNNI: ~136 ms / ~470 ms).
+- Shaders (`shaders/bilge_*.comp` -> `src/eif_vk_shaders.h` via `scripts/gen_spv.sh`) use baseline
+  Vulkan 1.0 compute (no optional extensions). Heads/kv_heads/head_dim<=128/n_layers<=64 come from
+  the GGUF; RoPE scaling comes from `nanoquant.rope.*` metadata (Llama-3 defaults for the Bilge
+  tokenizer). T > 1024 or dense (non-low-rank) weights fall back to the CPU.
+- Detection: any `llama` GGUF with `nanoquant.version` (or `bilge.nanoquant_version`) metadata and
+  `blk.*.attn_q.V/U/scale_pre/scale_post` tensors. A model file is not loadable by stock llama.cpp.
+- Build with Vulkan: `cmake -B build -S . -DBITLLM_ENABLE_VULKAN=ON`; without:
+  `-DBITLLM_ENABLE_VULKAN=OFF` (the CPU path compiles unchanged).
+
 ---
 
 ## 🧩 Embedding into Gleann / C Applications

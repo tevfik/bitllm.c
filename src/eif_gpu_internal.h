@@ -26,6 +26,13 @@ enum {
     EIF_GPU_K_ATTENTION,
     EIF_GPU_K_GEMM_Q8B,     /* INT8 weights with one scale per 32 codes (GGUF Q8_0 repacked) */
     EIF_GPU_K_GEMM_Q8B_BIG,
+    EIF_GPU_K_BILGE_SCALE,    /* Bilge input scale_pre pass */
+    EIF_GPU_K_BILGE_NQ,       /* Bilge NanoQuant low-rank binary linear */
+    EIF_GPU_K_BILGE_RMSNORM,  /* Bilge RMSNorm */
+    EIF_GPU_K_BILGE_ROPE,     /* Bilge half-split RoPE with Llama-3 scaling */
+    EIF_GPU_K_BILGE_ATTN,     /* Bilge bidirectional GQA attention */
+    EIF_GPU_K_BILGE_SILU_MUL, /* Bilge SwiGLU elementwise */
+    EIF_GPU_K_BILGE_POOL_NORM,/* Bilge mean pool + L2 normalize */
     EIF_GPU_K_COUNT
 };
 

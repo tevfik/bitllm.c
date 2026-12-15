@@ -1,0 +1,13 @@
+#version 450
+/* C[t,k] = A[t,k] * scale_pre[k] (scale floats live in the weights buffer at s_off) */
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC { uint K, s_off; } pc;
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= pc.K) return;
+    uint t = gl_WorkGroupID.y;
+    c[t * pc.K + k] = a[t * pc.K + k] * uintBitsToFloat(w[pc.s_off + k]);
+}

@@ -1,0 +1,62 @@
+#version 450
+/* Bidirectional GQA attention (fp32), general heads / kv_heads / head_dim <= 128, T <= 1024.
+ * One workgroup (128 threads) per (token, head); threads split keys and output dims. */
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(std430, set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    float scale;
+    uint T, heads, kv_heads, head_dim;
+} pc;
+shared float scores[1024];
+shared float red[128];
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint group = pc.heads / pc.kv_heads;
+    uint kvh = h / group;
+    uint qstride = pc.heads * pc.head_dim;
+    uint kstride = pc.kv_heads * pc.head_dim;
+    uint qbase = t * qstride + h * pc.head_dim;
+    for (uint j = tid; j < pc.T; j += 128u) {
+        uint kb = j * kstride + kvh * pc.head_dim;
+        float s = 0.0;
+        for (uint d = 0u; d < pc.head_dim; d++) s += q[qbase + d] * k[kb + d];
+        scores[j] = s * pc.scale;
+    }
+    barrier();
+    float mx = -1e30;
+    for (uint j = tid; j < pc.T; j += 128u) mx = max(mx, scores[j]);
+    red[tid] = mx;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+        barrier();
+    }
+    float maxv = red[0];
+    barrier();
+    float sm = 0.0;
+    for (uint j = tid; j < pc.T; j += 128u) {
+        float e = exp(scores[j] - maxv);
+        scores[j] = e;
+        sm += e;
+    }
+    red[tid] = sm;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float invsum = 1.0 / red[0];
+    if (tid < pc.head_dim) {
+        float acc = 0.0;
+        for (uint j = 0u; j < pc.T; j++) {
+            float wgt = scores[j] * invsum;
+            acc += wgt * v[j * kstride + kvh * pc.head_dim + tid];
+        }
+        o[qbase + tid] = acc;
+    }
+}

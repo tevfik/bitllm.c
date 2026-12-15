@@ -431,6 +431,66 @@ size_t eif_pretoken_len_granite(const char *p, const char *end)
     return (size_t)l0;
 }
 
+/* Bilge pre-tokenizer (BILGEM-AI/Bilge tokenizer.json, llama.cpp pre-type bilge):
+ *   [^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+ */
+size_t eif_pretoken_len_bilge(const char *p, const char *end)
+{
+    uint32_t c0;
+    int l0;
+    cp_class_t k0 = class_at(p, end, &l0, &c0);
+    uint32_t c;
+    int l;
+    cp_class_t k;
+    /* 1. [^\r\n\p{L}\p{N}]?\p{L}+ */
+    if (c0 != '\r' && c0 != '\n' && k0 != CP_LETTER && k0 != CP_NUMBER && p + l0 < end) {
+        const char *q = p + l0;
+        if (class_at(q, end, &l, &c) == CP_LETTER) {
+            while (q < end && class_at(q, end, &l, &c) == CP_LETTER) q += l;
+            return (size_t)(q - p);
+        }
+    }
+    if (k0 == CP_LETTER) {
+        const char *q = p;
+        while (q < end && class_at(q, end, &l, &c) == CP_LETTER) q += l;
+        return (size_t)(q - p);
+    }
+    /* 2. \p{N}{1,3} */
+    if (k0 == CP_NUMBER) {
+        const char *q = p;
+        int n = 0;
+        while (q < end && n < 3 && class_at(q, end, &l, &c) == CP_NUMBER) { q += l; n++; }
+        return (size_t)(q - p);
+    }
+    /* 3.  ?[^\s\p{L}\p{N}]+[\r\n]* */
+    {
+        const char *s = (c0 == ' ') ? p + 1 : p;
+        const char *q = s;
+        while (q < end) {
+            k = class_at(q, end, &l, &c);
+            if (k == CP_SPACE || k == CP_LETTER || k == CP_NUMBER) break;
+            q += l;
+        }
+        if (q > s) {
+            while (q < end && (*q == '\r' || *q == '\n')) q++;
+            return (size_t)(q - p);
+        }
+    }
+    /* 4-6. whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    if (k0 == CP_SPACE) {
+        const char *q = p, *prev = p, *last_nl_end = NULL;
+        while (q < end && class_at(q, end, &l, &c) == CP_SPACE) {
+            prev = q;
+            q += l;
+            if (c == '\r' || c == '\n') last_nl_end = q;
+        }
+        if (last_nl_end) return (size_t)(last_nl_end - p);
+        if (q >= end) return (size_t)(q - p);
+        if (prev > p) return (size_t)(prev - p);
+        return (size_t)(q - p);
+    }
+    return (size_t)l0;
+}
+
 /* GPT-2 byte -> printable UTF-8 character (the table used by every byte-level BPE vocabulary). */
 const char *eif_bpe_byte_to_unicode(uint8_t b)
 {

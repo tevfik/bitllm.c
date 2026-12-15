@@ -58,6 +58,11 @@ typedef struct {
     float attn_scale;      /**< 0=legacy 1/sqrt(head_dim); else fixed attention scale
                              *   (gemma-embedding2 uses 1.0: QK-norm makes scaling redundant) */
     int   n_embd_per_layer;/**< Per-layer embedding width (gemma-embedding2: 512; 0 = unsupported) */
+    bool  arch_bilge;      /**< Bilge-style bidirectional Llama / NanoQuant low-rank encoder */
+    float rope_scale_factor; /**< Llama-3 RoPE frequency scaling factor (1 = none) */
+    float rope_low_freq;     /**< Llama-3 low frequency factor */
+    float rope_high_freq;    /**< Llama-3 high frequency factor */
+    float rope_orig_max;     /**< Llama-3 original context length */
 } eif_bert_config_t;
 
 typedef struct {
@@ -214,6 +219,7 @@ typedef struct {
     int max_t_alloc;         /**< token capacity of the scratch buffers */
 
     bool is_initialized;
+    void *bilge;             /**< Bilge-embedding model weights (eif_bert_bilge.c) */
 } eif_bert_t;
 
 /**

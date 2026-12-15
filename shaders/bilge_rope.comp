@@ -1,0 +1,36 @@
+#version 450
+/* half-split RoPE with optional Llama-3 frequency scaling; general head_dim / heads */
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 4) buffer B { float b[]; };
+layout(push_constant) uniform PC {
+    float theta, factor, low, high, orig_max;
+    uint T, heads, head_dim;
+} pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint half_ = pc.head_dim >> 1;
+    uint pairs = pc.T * pc.heads * half_;
+    if (idx >= pairs) return;
+    uint i = idx % half_;
+    uint th = idx / half_;
+    uint h = th % pc.heads;
+    uint t = th / pc.heads;
+    float inv = 1.0 / pow(pc.theta, float(2u * i) / float(pc.head_dim));
+    if (pc.factor > 1.0) {
+        float wavelen = 6.2831853071795864769 / inv;
+        float low_wl = pc.orig_max / pc.low;
+        float high_wl = pc.orig_max / pc.high;
+        if (wavelen > low_wl) inv = inv / pc.factor;
+        else if (wavelen >= high_wl) {
+            float sm = (pc.orig_max / wavelen - pc.low) / (pc.high - pc.low);
+            inv = (1.0 - sm) * inv / pc.factor + sm * inv;
+        }
+    }
+    float angle = float(t) * inv;
+    float cs = cos(angle), sn = sin(angle);
+    uint base = (t * pc.heads + h) * pc.head_dim + i;
+    float x0 = a[base], x1 = a[base + half_];
+    b[base] = x0 * cs - x1 * sn;
+    b[base + half_] = x1 * cs + x0 * sn;
+}

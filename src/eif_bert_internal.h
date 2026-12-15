@@ -191,6 +191,11 @@ int bert_token_cap(const eif_bert_t *bert);
 /* eif_bert_modern.c */
 int eif_bert_forward_modern(eif_bert_t *bert, const int32_t *tokens, int T);
 
+/* eif_bert_bilge.c */
+int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_tensors, const uint8_t *data_start);
+int eif_bilge_embed(eif_bert_t *bert, const char *text, float *out_embedding);
+void eif_bilge_free(eif_bert_t *bert);
+
 /* eif_bert_gemma.c: Gemma-embedding encoders (norm_style 1) */
 int eif_bert_embed_gemma(eif_bert_t *bert, const char *text, float *out_embedding);
 int eif_bert_embed_gemma2(eif_bert_t *bert, const char *text, float *out_embedding);

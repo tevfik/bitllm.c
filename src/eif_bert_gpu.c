@@ -38,7 +38,9 @@ static unsigned long g_forwards;
 
 static int env_enabled(void)
 {
-    const char *e = getenv("BITLLM_BERT_GPU");
+    const char *e = getenv("BITLLM_GPU");
+    if (e && *e) return *e != '0';
+    e = getenv("BITLLM_BERT_GPU");
     return e && *e && *e != '0';
 }
 

@@ -119,7 +119,7 @@ static int bert_setup_vocab_and_scratch(eif_bert_t *bert)
     bert->scratch_v      = (float *)malloc((size_t)max_t * dim_a * sizeof(float));
     bert->scratch_att    = (float *)malloc((size_t)bert->config.n_heads * max_t * max_t * sizeof(float));
     /* Gated FFN (GEGLU) needs a second [T x inter] buffer for the gate branch */
-    size_t inter_mult = bert->config.arch_modern ? 3 : (bert->weights.ffn_gate_w ? 2 : 1); /* modern: fused up [2 ff] + gated result [ff] */
+    size_t inter_mult = bert->config.arch_modern ? 3 : (bert->weights.ffn_gate_w || bert->config.arch_bilge ? 2 : 1); /* modern: fused up [2 ff] + gated result [ff] */
     bert->scratch_inter  = (float *)malloc((size_t)max_t * inter_dim * inter_mult * sizeof(float));
     bert->scratch_proj   = (float *)malloc((size_t)max_t * proj_dim * sizeof(float));
     if (bert->config.n_embd_per_layer > 0) {
@@ -194,6 +194,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     float rope_freq = 0.0f, rope_freq_swa = 0.0f, rms_eps = 0.0f;
     int sliding_window = 0;
     int tok_model_bert = 0, tok_model_known = 0, tok_model_unigram = 0, tok_model_spm = 0, tok_model_gemma4 = 0, add_space_prefix = 1, pre_kind = 0, tok_model_gpt2 = 0, swa_pattern = 0;
+    float nq_rope_factor = 0.0f, nq_rope_low = 0.0f, nq_rope_high = 0.0f, nq_rope_orig = 0.0f;
+    int nq_version = 0;
     char hidden_act[16] = "";
     char arch_name[64] = {0};
 
@@ -217,7 +219,17 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         } else if (strcmp(key, "tokenizer.ggml.pre") == 0 && vtype == 8) {
             char pre[64];
             gguf_read_str(&p, pre, sizeof(pre));
-            pre_kind = strcmp(pre, "granite-embed-multi-97m") == 0 ? 2 : (strcmp(pre, "roberta-bpe") == 0 || strcmp(pre, "gpt-2") == 0 || strcmp(pre, "jina-v2-code") == 0 || strcmp(pre, "jina-v2-de") == 0 || strcmp(pre, "jina-v2-es") == 0 || strcmp(pre, "default") == 0) ? 1 : 0;
+            pre_kind = strcmp(pre, "granite-embed-multi-97m") == 0 ? 2 : strcmp(pre, "bilge") == 0 ? 3 : (strcmp(pre, "roberta-bpe") == 0 || strcmp(pre, "gpt-2") == 0 || strcmp(pre, "jina-v2-code") == 0 || strcmp(pre, "jina-v2-de") == 0 || strcmp(pre, "jina-v2-es") == 0 || strcmp(pre, "default") == 0) ? 1 : 0;
+        } else if ((strcmp(key, "nanoquant.version") == 0 || strcmp(key, "bilge.nanoquant_version") == 0) && vtype == 4) {
+            nq_version = (int)gguf_read_u32(&p);
+        } else if (strcmp(key, "nanoquant.rope.factor") == 0 && vtype == 6) {
+            memcpy(&nq_rope_factor, p, 4); p += 4;
+        } else if (strcmp(key, "nanoquant.rope.low_freq_factor") == 0 && vtype == 6) {
+            memcpy(&nq_rope_low, p, 4); p += 4;
+        } else if (strcmp(key, "nanoquant.rope.high_freq_factor") == 0 && vtype == 6) {
+            memcpy(&nq_rope_high, p, 4); p += 4;
+        } else if (strcmp(key, "nanoquant.rope.original_context_length") == 0 && vtype == 6) {
+            memcpy(&nq_rope_orig, p, 4); p += 4;
         } else if (strstr(key, "attention.sliding_window_pattern") && vtype == 4) {
             swa_pattern = (int)gguf_read_u32(&p);
         } else if (strstr(key, ".hidden_activation") && vtype == 8) {
@@ -372,6 +384,12 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     bert->config.ffn_silu = false;
     if (strcmp(arch_name, "nomic-bert") == 0) { bert->config.use_rope = true; bert->config.ffn_silu = true; }
     bert->config.arch_modern = strcmp(arch_name, "modern-bert") == 0;
+    bert->config.arch_bilge = (strcmp(arch_name, "llama") == 0) && (pre_kind == 3 || nq_version > 0);
+    if (bert->config.arch_bilge && bert->config.norm_eps <= 0.0f) bert->config.norm_eps = 1e-5f;
+    bert->config.rope_scale_factor = nq_rope_factor > 0.0f ? nq_rope_factor : (pre_kind == 3 ? 32.0f : 1.0f);
+    bert->config.rope_low_freq = nq_rope_low > 0.0f ? nq_rope_low : 1.0f;
+    bert->config.rope_high_freq = nq_rope_high > 0.0f ? nq_rope_high : 4.0f;
+    bert->config.rope_orig_max = nq_rope_orig > 0.0f ? nq_rope_orig : 8192.0f;
     bert->config.swa_pattern = swa_pattern > 0 ? swa_pattern : 3;
     if (bert->config.arch_modern) bert->config.ffn_silu = strcmp(hidden_act, "silu") == 0;
     bert->config.emb_scale = 0.0f;
@@ -419,6 +437,13 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     size_t header_len = (size_t)(p - addr);
     size_t data_start_offset = (header_len + alignment - 1) & ~(size_t)(alignment - 1);
     const uint8_t *data_start = addr + data_start_offset;
+
+    if (bert->config.arch_bilge) {
+        int rc = eif_bilge_bind(bert, tdescs, (int)n_tensors, data_start);
+        free(tdescs);
+        if (rc != 0) return rc;
+        return bert_setup_vocab_and_scratch(bert);
+    }
 
     uint32_t tok_type = 0;
     bert->weights.token_emb = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "token_embd.weight", &tok_type);
@@ -1146,6 +1171,7 @@ int eif_bert_load(eif_bert_t *bert, const char *model_path)
 void eif_bert_free(eif_bert_t *bert)
 {
     if (!bert || !bert->is_initialized) return;
+    eif_bilge_free(bert);
 
     if (bert->weights.pos_emb_allocated && bert->weights.pos_emb) {
         free((void *)bert->weights.pos_emb);
@@ -1522,6 +1548,7 @@ static int bert_forward(eif_bert_t *bert, const int32_t *tokens, const uint8_t *
 int eif_bert_embed(eif_bert_t *bert, const char *text, float *out_embedding)
 {
     if (!bert || !bert->is_initialized || !text || !out_embedding) return -1;
+    if (bert->config.arch_bilge) return eif_bilge_embed(bert, text, out_embedding);
     if (bert->config.norm_style == 1) {
         if (bert->config.n_embd_per_layer > 0) return eif_bert_embed_gemma2(bert, text, out_embedding);
         return eif_bert_embed_gemma(bert, text, out_embedding);

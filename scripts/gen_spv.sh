@@ -23,6 +23,13 @@ softmax       softmax.comp
 bcast         bcast.comp
 merge         merge.comp
 attention     attention.comp --target-env vulkan1.1
+bilge_scale   bilge_scale.comp
+bilge_nq      bilge_nq.comp
+bilge_rmsnorm bilge_rmsnorm.comp
+bilge_rope    bilge_rope.comp
+bilge_attn    bilge_attn.comp
+bilge_silu_mul bilge_silu_mul.comp
+bilge_pool_norm bilge_pool_norm.comp
 "
 
 {

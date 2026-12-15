@@ -390,7 +390,7 @@ static int byte_bpe_tokenize(const eif_bert_vocab_t *v, const char *text, int32_
     char *mapped = (char *)malloc(n * 2 + 8);
     if (!mapped) return -1;
     for (const char *c = text; c < end && n_out < max_body;) {
-        size_t plen = v->byte_bpe == 2 ? eif_pretoken_len_granite(c, end) : eif_pretoken_len_gpt2(c, end);
+        size_t plen = v->byte_bpe == 2 ? eif_pretoken_len_granite(c, end) : v->byte_bpe == 3 ? eif_pretoken_len_bilge(c, end) : eif_pretoken_len_gpt2(c, end);
         if (plen == 0) plen = 1;
         size_t m = 0;
         for (size_t k = 0; k < plen; k++) {
@@ -405,7 +405,7 @@ static int byte_bpe_tokenize(const eif_bert_vocab_t *v, const char *text, int32_
         c += plen;
     }
     free(mapped);
-    out[n_out++] = (v->sep_id >= 0) ? v->sep_id : 2;
+    if (v->byte_bpe != 3 && n_out < max_tokens - 1) out[n_out++] = (v->sep_id >= 0) ? v->sep_id : 2;
     return n_out;
 }
 

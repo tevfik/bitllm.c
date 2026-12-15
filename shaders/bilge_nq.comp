@@ -1,0 +1,81 @@
+#version 450
+/* Bilge NanoQuant low-rank binary linear (word-major transposed weights).
+ * Workgroup = 256 threads = 4 warps x 64 lanes; each lane owns one output row n and a tile of BM=8
+ * tokens; the 4 warps split the K words between them and reduce via shared memory.
+ * Weight loads W[wi * N + n] are coalesced across lanes; x / scale_pre loads are warp-uniform.
+ * Input is pre-scaled by bilge_scale (scale_pre applied once per token/input dim).
+ * flags: bit0 = multiply result by scale_post[n] (stage U); bit1 = add to existing C.
+ */
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 4) buffer C { float c[]; };
+
+layout(push_constant) uniform PC {
+    uint M, N, K, words, b_off, s_off, flags;
+} pc;
+
+#define BM 8
+#define KSPLIT 4
+shared float red[KSPLIT][BM][64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 63u;
+    uint warp = tid >> 6;
+    uint n = gl_WorkGroupID.x * 64u + lane;
+    uint m0 = gl_WorkGroupID.y * BM;
+    if (m0 >= pc.M || n >= pc.N) return;
+    bool out_scale_on = (pc.flags & 1u) != 0u;
+    bool residual = (pc.flags & 2u) != 0u;
+    uint mact = pc.M - m0;
+    if (mact > BM) mact = BM;
+    bool full = (mact == 8u);
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    uint wrow = pc.b_off + n;
+    for (uint wi = warp; wi < pc.words; wi += KSPLIT) {
+        uint word = w[wrow + wi * pc.N];
+        uint kb = wi << 5;
+        for (uint b = 0u; b < 32u; b++) {
+            uint kk = kb + b;
+            float mul = ((word >> b) & 1u) != 0u ? -1.0 : 1.0;
+            if (full) {
+                a0 += mul * a[(m0 + 0u) * pc.K + kk];
+                a1 += mul * a[(m0 + 1u) * pc.K + kk];
+                a2 += mul * a[(m0 + 2u) * pc.K + kk];
+                a3 += mul * a[(m0 + 3u) * pc.K + kk];
+                a4 += mul * a[(m0 + 4u) * pc.K + kk];
+                a5 += mul * a[(m0 + 5u) * pc.K + kk];
+                a6 += mul * a[(m0 + 6u) * pc.K + kk];
+                a7 += mul * a[(m0 + 7u) * pc.K + kk];
+            } else {
+                if (mact > 0u) a0 += mul * a[(m0 + 0u) * pc.K + kk];
+                if (mact > 1u) a1 += mul * a[(m0 + 1u) * pc.K + kk];
+                if (mact > 2u) a2 += mul * a[(m0 + 2u) * pc.K + kk];
+                if (mact > 3u) a3 += mul * a[(m0 + 3u) * pc.K + kk];
+                if (mact > 4u) a4 += mul * a[(m0 + 4u) * pc.K + kk];
+                if (mact > 5u) a5 += mul * a[(m0 + 5u) * pc.K + kk];
+                if (mact > 6u) a6 += mul * a[(m0 + 6u) * pc.K + kk];
+            }
+        }
+    }
+    red[warp][0][lane] = a0; red[warp][1][lane] = a1; red[warp][2][lane] = a2; red[warp][3][lane] = a3;
+    red[warp][4][lane] = a4; red[warp][5][lane] = a5; red[warp][6][lane] = a6; red[warp][7][lane] = a7;
+    barrier();
+    if (warp == 0u) {
+        float s[8];
+        for (int bm = 0; bm < BM; bm++) s[bm] = 0.0;
+        for (uint ww = 0u; ww < KSPLIT; ww++) {
+            for (int bm = 0; bm < BM; bm++) s[bm] += red[ww][bm][lane];
+        }
+        float out_scale = out_scale_on ? uintBitsToFloat(w[pc.s_off + n]) : 1.0;
+        for (int bm = 0; bm < BM; bm++) {
+            uint m = m0 + uint(bm);
+            if (m < pc.M) {
+                float v = s[bm] * out_scale;
+                if (residual) v += c[m * pc.N + n];
+                c[m * pc.N + n] = v;
+            }
+        }
+    }
+}

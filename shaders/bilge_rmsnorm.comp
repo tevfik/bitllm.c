@@ -1,0 +1,29 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC {
+    float eps;
+    uint rows, dim, w_off;
+} pc;
+shared float sh[256];
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = t * pc.dim;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 256u) {
+        float v = a[base + i];
+        ss += v * v;
+    }
+    sh[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float inv = 1.0 / sqrt(sh[0] / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 256u)
+        c[base + i] = a[base + i] * inv * uintBitsToFloat(w[pc.w_off + i]);
+}
