@@ -24,7 +24,9 @@
  * packed bit 0 -> +1, bit 1 -> -1; activations are quantized to u8 s.t. q = round(x/sx) + 128. */
 static int8_t BILGE_S8[256][8] __attribute__((aligned(8)));
 static int bilge_signs_ready = 0;
+#if defined(EIF_ARCH_X86_64)
 static int bilge_has_vnni = 0;
+#endif
 
 static void bilge_init_signs(void)
 {
@@ -39,6 +41,7 @@ static void bilge_init_signs(void)
     bilge_signs_ready = 1;
 }
 
+#if defined(EIF_ARCH_X86_64)
 static inline int32_t bilge_hsum_i32(__m256i v)
 {
     __m128i lo = _mm256_castsi256_si128(v);
@@ -108,6 +111,7 @@ static int32_t bilge_dot_exp_avx2(const int8_t *w, const uint8_t *xq, int nw)
     }
     return bilge_hsum_i32(_mm256_add_epi32(a0, a1));
 }
+#endif /* EIF_ARCH_X86_64 */
 
 static int32_t bilge_dot_exp_scalar(const int8_t *w, const uint8_t *xq, int nw)
 {
