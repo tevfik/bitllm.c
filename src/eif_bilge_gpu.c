@@ -32,6 +32,9 @@ typedef struct {
     uint32_t dim, n_heads, n_kv, head_dim;
     float rope_factor, rope_low, rope_high, rope_orig, theta;
     eif_gpu_buf_t *gx, *gxb, *gq, *gk, *gv, *ggate, *gup, *gh, *gmid, *gxs, *gout;
+    eif_gpu_buf_t *gq8, *gs8;   /* quantized int8 activations + per-token scales */
+    uint32_t max_k;
+    int use_i8;
     int cap_t, cap_rank;
     float *out_map;
     float eps;
@@ -52,6 +55,12 @@ static int env_enabled(void)
     return e && *e && *e != '0';
 }
 
+static int env_on_local(const char *name)
+{
+    const char *v = getenv(name);
+    return v && *v && strcmp(v, "0") != 0;
+}
+
 static bilge_nq_lin_t *lin_at(eif_bilge_model_t *m, int l, int k)
 {
     switch (k) {
@@ -67,7 +76,7 @@ static bilge_nq_lin_t *lin_at(eif_bilge_model_t *m, int l, int k)
 
 static void destroy_acts(void)
 {
-    eif_gpu_buf_t **bs[] = {&G.gx, &G.gxb, &G.gq, &G.gk, &G.gv, &G.ggate, &G.gup, &G.gh, &G.gmid, &G.gxs};
+    eif_gpu_buf_t **bs[] = {&G.gx, &G.gxb, &G.gq, &G.gk, &G.gv, &G.ggate, &G.gup, &G.gh, &G.gmid, &G.gxs, &G.gq8, &G.gs8};
     for (size_t i = 0; i < sizeof(bs) / sizeof(bs[0]); i++) {
         if (*bs[i]) { eif_gpu_buf_destroy(&G.ctx, *bs[i]); *bs[i] = NULL; }
     }
@@ -101,6 +110,10 @@ static int gpu_ready(void)
         }
     }
     fprintf(stderr, "eif_bilge: Vulkan device: %s\n", G.ctx.device_name);
+    G.use_i8 = eif_gpu_kernel_available(&G.ctx, EIF_GPU_K_BILGE_QUANT) &&
+               eif_gpu_kernel_available(&G.ctx, EIF_GPU_K_BILGE_NQ_I8);
+    if (env_on_local("BITLLM_BILGE_GPU_FLOAT")) G.use_i8 = 0;
+    if (G.use_i8) fprintf(stderr, "eif_bilge: int8 dot path enabled\n");
     G.state = 1;
     return 1;
 }
@@ -172,6 +185,7 @@ static int upload_weights(eif_bilge_model_t *m)
     G.wbytes = bytes;
     G.max_rank = max_rank;
     G.dim = (uint32_t)dim;
+    G.max_k = (uint32_t)(dim > m->inter_dim ? dim : m->inter_dim);
     G.n_heads = (uint32_t)m->n_heads;
     G.n_kv = (uint32_t)m->n_kv;
     G.head_dim = (uint32_t)m->head_dim;
@@ -212,7 +226,7 @@ static int same_model(eif_bilge_model_t *a, eif_bilge_model_t *b)
 static int ensure_acts(eif_bilge_model_t *m, int T)
 {
     int dim = m->dim, inter = m->inter_dim, kv = m->n_kv * m->head_dim;
-    if (G.cap_t >= T && G.cap_rank >= (int)G.max_rank && G.gx) return 1;
+    if (G.cap_t >= T && G.cap_rank >= (int)G.max_rank && G.gx && G.gq8 && G.gs8) return 1;
     destroy_acts();
     size_t fdim = (size_t)T * (size_t)dim * sizeof(float);
     size_t fkv = (size_t)T * (size_t)kv * sizeof(float);
@@ -228,7 +242,10 @@ static int ensure_acts(eif_bilge_model_t *m, int T)
     G.gh = eif_gpu_buf_create(&G.ctx, finter, false);
     G.gmid = eif_gpu_buf_create(&G.ctx, fmid, false);
     G.gxs = eif_gpu_buf_create(&G.ctx, fdim, false);
-    if (!G.gx || !G.gxb || !G.gq || !G.gk || !G.gv || !G.ggate || !G.gup || !G.gh || !G.gmid || !G.gxs) {
+    G.gq8 = eif_gpu_buf_create(&G.ctx, (size_t)T * (size_t)(G.max_k / 4u) * sizeof(uint32_t), false);
+    G.gs8 = eif_gpu_buf_create(&G.ctx, (size_t)T * sizeof(float), false);
+    if (!G.gx || !G.gxb || !G.gq || !G.gk || !G.gv || !G.ggate || !G.gup || !G.gh || !G.gmid || !G.gxs ||
+        !G.gq8 || !G.gs8) {
         destroy_acts();
         return 0;
     }
@@ -244,10 +261,36 @@ typedef struct { float scale; uint32_t T, heads, kv_heads, head_dim; } attn_pc_t
 typedef struct { uint32_t n; } silu_pc_t;
 typedef struct { uint32_t T, dim; } pool_pc_t;
 
+typedef struct { uint32_t K, s_off, use_scale; } quant_pc_t;
+
+static int rec_quant(int T, eif_gpu_buf_t *A, uint32_t K, uint32_t s_off, uint32_t use_scale)
+{
+    quant_pc_t p = {K, s_off, use_scale};
+    eif_gpu_buf_t *b[5] = {A, G.wbuf, G.gs8, NULL, G.gq8};
+    if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_QUANT, b, &p, sizeof(p), (uint32_t)T, 1, 1)) return 0;
+    eif_gpu_cmd_barrier(&G.ctx);
+    return 1;
+}
+
 static int rec_nq(int T, int l, int k, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint32_t residual)
 {
     nq_ref_t *r = &G.lin[l][k];
     uint32_t gy = (uint32_t)((T + 7) / 8);
+    if (G.use_i8) {
+        if (!rec_quant(T, A, r->in, r->sp_off, 1u)) return 0;
+        nq_pc_t p1 = {(uint32_t)T, r->rank, r->in, r->words_in, r->v_off, r->sp_off, 0u};
+        eif_gpu_buf_t *b1[5] = {G.gq8, G.wbuf, G.gs8, NULL, G.gmid};
+        uint32_t gx1 = (r->rank + 63u) / 64u;
+        if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_NQ_I8, b1, &p1, sizeof(p1), gx1, gy, 1)) return 0;
+        eif_gpu_cmd_barrier(&G.ctx);
+        if (!rec_quant(T, G.gmid, r->rank, 0u, 0u)) return 0;
+        nq_pc_t p2 = {(uint32_t)T, r->out, r->rank, r->words_rank, r->u_off, r->so_off, 1u | (residual ? 2u : 0u)};
+        eif_gpu_buf_t *b2[5] = {G.gq8, G.wbuf, G.gs8, NULL, C};
+        uint32_t gx2 = (r->out + 63u) / 64u;
+        if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_NQ_I8, b2, &p2, sizeof(p2), gx2, gy, 1)) return 0;
+        eif_gpu_cmd_barrier(&G.ctx);
+        return 1;
+    }
     nq_pc_t p1 = {(uint32_t)T, r->rank, r->in, r->words_in, r->v_off, r->sp_off, 0u};
     eif_gpu_buf_t *b1[5] = {A, G.wbuf, NULL, NULL, G.gmid};
     uint32_t gx1 = (r->rank + 63u) / 64u;

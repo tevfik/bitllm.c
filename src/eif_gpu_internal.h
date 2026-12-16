@@ -33,6 +33,8 @@ enum {
     EIF_GPU_K_BILGE_ATTN,     /* Bilge bidirectional GQA attention */
     EIF_GPU_K_BILGE_SILU_MUL, /* Bilge SwiGLU elementwise */
     EIF_GPU_K_BILGE_POOL_NORM,/* Bilge mean pool + L2 normalize */
+    EIF_GPU_K_BILGE_QUANT,    /* Bilge u8 activation quantization */
+    EIF_GPU_K_BILGE_NQ_I8,    /* Bilge NanoQuant int8 dot-product linear */
     EIF_GPU_K_COUNT
 };
 

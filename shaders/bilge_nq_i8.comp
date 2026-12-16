@@ -1,0 +1,106 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+/* int8 dot-product variant of bilge_nq for devices with shaderIntegerDotProduct.
+ * Packed u8 activations come from bilge_quant (per-token scale S); +/-1 weights are
+ * unpacked from nibbles into signed bytes and dotted 4 MACs at a time.
+ * bindings: 0 Q packed u8 [T, K/4] uint, 1 W word-major packed weights (+ scale_post
+ *           at s_off), 2 S [T] float, 4 C float [T, N]. Same grid/push constants as
+ *           bilge_nq: grid (ceil(N/64), ceil(T/8), 1), 256 threads, 4 warps split K.
+ */
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer Q { uint q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 2) readonly buffer S { float s[]; };
+layout(std430, set = 0, binding = 4) buffer C { float c[]; };
+layout(push_constant) uniform PC {
+    uint M, N, K, words, b_off, s_off, flags;
+} pc;
+#define BM 8
+#define KSPLIT 4
+shared uint shQ[BM * 64];      /* 8 tokens x 64 packed activation words per 8-weight-word tile */
+shared int red[KSPLIT][BM][64];
+shared uint redOnes[KSPLIT][64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 63u;
+    uint warp = tid >> 6;
+    uint n = gl_WorkGroupID.x * 64u + lane;
+    uint m0 = gl_WorkGroupID.y * BM;
+    if (m0 >= pc.M) return;
+    bool in_range = n < pc.N;
+    bool out_scale_on = (pc.flags & 1u) != 0u;
+    bool residual = (pc.flags & 2u) != 0u;
+    uint mact = pc.M - m0;
+    if (mact > BM) mact = BM;
+    uint kw = pc.K >> 2;
+    uint wrow = pc.b_off + min(n, pc.N - 1u);
+    int a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+    uint ones = 0u;
+
+    for (uint wbase = 0u; wbase < pc.words; wbase += 8u) {
+        for (uint j = 0u; j < 2u; j++) {
+            uint idx = tid + j * 256u;        /* 0..511 */
+            uint m = idx >> 6;                /* token 0..7 */
+            uint qw = idx & 63u;              /* activation word inside tile */
+            uint wprime = wbase + (qw >> 3);  /* weight word inside tile */
+            uint qwi = (wprime << 3) + (qw & 7u);
+            uint val = 0u;
+            if (m0 + m < pc.M && wprime < pc.words && qwi < kw)
+                val = q[(m0 + m) * kw + qwi];
+            shQ[idx] = val;
+        }
+        barrier();
+        for (uint tt = 0u; tt < 2u; tt++) {
+            uint wi = wbase + warp + tt * KSPLIT;
+            if (wi < pc.words) {
+                uint word = in_range ? w[wrow + wi * pc.N] : 0u;
+                ones += bitCount(word);
+                uint qb = (wi - wbase) << 3;
+                for (uint cc = 0u; cc < 8u; cc++) {
+                    uint nib = (word >> (cc << 2)) & 0xFu;
+                    uint spread = (nib * 0x00204081u) & 0x01010101u;
+                    uint wb = 0x01010101u + spread * 254u;
+                    int wbs = int(wb);
+                    uint qo = qb + cc;
+                    a0 += dotPacked4x8EXT(wbs, shQ[0u * 64u + qo]);
+                    a1 += dotPacked4x8EXT(wbs, shQ[1u * 64u + qo]);
+                    a2 += dotPacked4x8EXT(wbs, shQ[2u * 64u + qo]);
+                    a3 += dotPacked4x8EXT(wbs, shQ[3u * 64u + qo]);
+                    a4 += dotPacked4x8EXT(wbs, shQ[4u * 64u + qo]);
+                    a5 += dotPacked4x8EXT(wbs, shQ[5u * 64u + qo]);
+                    a6 += dotPacked4x8EXT(wbs, shQ[6u * 64u + qo]);
+                    a7 += dotPacked4x8EXT(wbs, shQ[7u * 64u + qo]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    red[warp][0][lane] = a0; red[warp][1][lane] = a1; red[warp][2][lane] = a2; red[warp][3][lane] = a3;
+    red[warp][4][lane] = a4; red[warp][5][lane] = a5; red[warp][6][lane] = a6; red[warp][7][lane] = a7;
+    redOnes[warp][lane] = ones;
+    barrier();
+    if (warp == 0u) {
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+        uint osum = 0u;
+        for (uint ww = 0u; ww < KSPLIT; ww++) {
+            s0 += red[ww][0][lane]; s1 += red[ww][1][lane]; s2 += red[ww][2][lane]; s3 += red[ww][3][lane];
+            s4 += red[ww][4][lane]; s5 += red[ww][5][lane]; s6 += red[ww][6][lane]; s7 += red[ww][7][lane];
+            osum += redOnes[ww][lane];
+        }
+        int corr = 128 * (int(pc.K) - 2 * int(osum));
+        float out_scale = (out_scale_on && in_range) ? uintBitsToFloat(w[pc.s_off + n]) : 1.0;
+        if (in_range) {
+            float st; float v;
+            if (0u < mact) { st = s[m0 + 0u]; v = float(s0 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 0u) * pc.N + n]; c[(m0 + 0u) * pc.N + n] = v; }
+            if (1u < mact) { st = s[m0 + 1u]; v = float(s1 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 1u) * pc.N + n]; c[(m0 + 1u) * pc.N + n] = v; }
+            if (2u < mact) { st = s[m0 + 2u]; v = float(s2 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 2u) * pc.N + n]; c[(m0 + 2u) * pc.N + n] = v; }
+            if (3u < mact) { st = s[m0 + 3u]; v = float(s3 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 3u) * pc.N + n]; c[(m0 + 3u) * pc.N + n] = v; }
+            if (4u < mact) { st = s[m0 + 4u]; v = float(s4 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 4u) * pc.N + n]; c[(m0 + 4u) * pc.N + n] = v; }
+            if (5u < mact) { st = s[m0 + 5u]; v = float(s5 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 5u) * pc.N + n]; c[(m0 + 5u) * pc.N + n] = v; }
+            if (6u < mact) { st = s[m0 + 6u]; v = float(s6 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 6u) * pc.N + n]; c[(m0 + 6u) * pc.N + n] = v; }
+            if (7u < mact) { st = s[m0 + 7u]; v = float(s7 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 7u) * pc.N + n]; c[(m0 + 7u) * pc.N + n] = v; }
+        }
+    }
+}

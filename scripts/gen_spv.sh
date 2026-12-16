@@ -30,6 +30,8 @@ bilge_rope    bilge_rope.comp
 bilge_attn    bilge_attn.comp
 bilge_silu_mul bilge_silu_mul.comp
 bilge_pool_norm bilge_pool_norm.comp
+bilge_quant   bilge_quant.comp
+bilge_nq_i8   bilge_nq_i8.comp
 "
 
 {

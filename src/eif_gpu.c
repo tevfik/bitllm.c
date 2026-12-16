@@ -401,9 +401,12 @@ static bool vk_create_pipelines(vk_state_t *s)
         [EIF_GPU_K_BILGE_ATTN] = {eif_spv_bilge_attn, sizeof(eif_spv_bilge_attn)},
         [EIF_GPU_K_BILGE_SILU_MUL] = {eif_spv_bilge_silu_mul, sizeof(eif_spv_bilge_silu_mul)},
         [EIF_GPU_K_BILGE_POOL_NORM] = {eif_spv_bilge_pool_norm, sizeof(eif_spv_bilge_pool_norm)},
+        [EIF_GPU_K_BILGE_QUANT] = {eif_spv_bilge_quant, sizeof(eif_spv_bilge_quant)},
+        [EIF_GPU_K_BILGE_NQ_I8] = {eif_spv_bilge_nq_i8, sizeof(eif_spv_bilge_nq_i8)},
     };
     /* optional kernels: shared memory need, and attention also needs 8-lane-aligned subgroup shuffles */
-    static const uint32_t shared_bytes[EIF_GPU_K_COUNT] = { [EIF_GPU_K_ATTENTION] = 44 * 1024, [EIF_GPU_K_BILGE_NQ] = 8 * 1024 };
+    static const uint32_t shared_bytes[EIF_GPU_K_COUNT] = { [EIF_GPU_K_ATTENTION] = 44 * 1024, [EIF_GPU_K_BILGE_NQ] = 8 * 1024,
+                                                             [EIF_GPU_K_BILGE_QUANT] = 1024, [EIF_GPU_K_BILGE_NQ_I8] = 12 * 1024 };
     VkDescriptorSetLayoutBinding b[EIF_VK_NBIND];
     for (int i = 0; i < EIF_VK_NBIND; i++) {
         b[i].binding = (uint32_t)i;
@@ -448,7 +451,11 @@ static bool vk_create_pipelines(vk_state_t *s)
         };
         VkResult r = s->vkCreateComputePipelines(s->device, VK_NULL_HANDLE, 1, &ci, NULL, &s->pipes[k]);
         s->vkDestroyShaderModule(s->device, mod, NULL);
-        if (r != VK_SUCCESS) return false;
+        if (r != VK_SUCCESS) {
+            s->pipes[k] = VK_NULL_HANDLE;
+            if (k == EIF_GPU_K_BILGE_QUANT || k == EIF_GPU_K_BILGE_NQ_I8) continue;
+            return false;
+        }
     }
     VkDescriptorPoolSize ps = {
         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -597,6 +604,44 @@ static bool vk_init_state(eif_gpu_context_t *ctx, vk_state_t *s)
     if (props.limits.maxPushConstantsSize < 128 || props.limits.maxComputeWorkGroupInvocations < 256 ||
         props.limits.maxComputeSharedMemorySize < 16384)
         return false;
+    bool dot_ext = false, dot_feat = false;
+    PFN_vkEnumerateDeviceExtensionProperties enum_ext =
+        (PFN_vkEnumerateDeviceExtensionProperties)s->vkGetInstanceProcAddr(s->instance, "vkEnumerateDeviceExtensionProperties");
+    if (enum_ext) {
+        uint32_t ne = 0;
+        if (enum_ext(s->phys, NULL, &ne, NULL) == VK_SUCCESS && ne > 0 && ne < 4096) {
+            VkExtensionProperties *eps = (VkExtensionProperties *)malloc((size_t)ne * sizeof(*eps));
+            if (eps) {
+                if (enum_ext(s->phys, NULL, &ne, eps) >= 0) {
+                    for (uint32_t i = 0; i < ne; i++) {
+                        if (strcmp(eps[i].extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) {
+                            dot_ext = true;
+                            break;
+                        }
+                    }
+                }
+                free(eps);
+            }
+        }
+    }
+    if (api >= VK_API_VERSION_1_1 && props.apiVersion >= VK_API_VERSION_1_1) {
+        PFN_vkGetPhysicalDeviceFeatures2 getf2 =
+            (PFN_vkGetPhysicalDeviceFeatures2)s->vkGetInstanceProcAddr(s->instance, "vkGetPhysicalDeviceFeatures2");
+        if (!getf2)
+            getf2 = (PFN_vkGetPhysicalDeviceFeatures2)s->vkGetInstanceProcAddr(s->instance, "vkGetPhysicalDeviceFeatures2KHR");
+        if (getf2) {
+            VkPhysicalDeviceShaderIntegerDotProductFeatures df = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+            };
+            VkPhysicalDeviceFeatures2 f2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                .pNext = &df,
+            };
+            getf2(s->phys, &f2);
+            dot_feat = df.shaderIntegerDotProduct == VK_TRUE;
+        }
+    }
+    bool want_dot = dot_ext && dot_feat;
     s->vkGetPhysicalDeviceMemoryProperties(s->phys, &s->mem_props);
 
     float prio = 1.0f;
@@ -606,12 +651,27 @@ static bool vk_init_state(eif_gpu_context_t *ctx, vk_state_t *s)
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dotf = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+        .shaderIntegerDotProduct = VK_TRUE,
+    };
+    const char *dot_name = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
     VkDeviceCreateInfo di = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = want_dot ? (const void *)&dotf : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qi,
+        .enabledExtensionCount = want_dot ? 1u : 0u,
+        .ppEnabledExtensionNames = want_dot ? &dot_name : NULL,
     };
-    if (s->vkCreateDevice(s->phys, &di, NULL, &s->device) != VK_SUCCESS) {
+    VkResult devr = s->vkCreateDevice(s->phys, &di, NULL, &s->device);
+    if (devr != VK_SUCCESS && want_dot) {
+        di.pNext = NULL;
+        di.enabledExtensionCount = 0;
+        di.ppEnabledExtensionNames = NULL;
+        devr = s->vkCreateDevice(s->phys, &di, NULL, &s->device);
+    }
+    if (devr != VK_SUCCESS) {
         s->device = VK_NULL_HANDLE;
         return false;
     }

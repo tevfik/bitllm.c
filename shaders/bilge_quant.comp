@@ -1,0 +1,54 @@
+#version 450
+/* Quantize bilge activations to u8 (offset by 128) with a per-token abs-max scale.
+ * One workgroup (256 threads) per token. The scale_pre vector at W[s_off] is applied
+ * when use_scale != 0 (linear inputs); intermediate V outputs pass use_scale = 0.
+ * bindings: 0 A raw activations [T,K] float, 1 W weights/scales, 2 S [T] float,
+ *           4 Q [T, K/4] uint (4 activations per word, little endian).
+ */
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer S { float s[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Q { uint q[]; };
+layout(push_constant) uniform PC { uint K, s_off, use_scale; } pc;
+shared float sh[256];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = t * pc.K;
+    float mx = 0.0;
+    for (uint k = tid; k < pc.K; k += 256u) {
+        float v = a[base + k];
+        if (pc.use_scale != 0u) v *= uintBitsToFloat(w[pc.s_off + k]);
+        float av = abs(v);
+        if (av > mx) mx = av;
+    }
+    sh[tid] = mx;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) {
+            float o = sh[tid + st];
+            if (o > sh[tid]) sh[tid] = o;
+        }
+        barrier();
+    }
+    float maxv = sh[0];
+    float inv = maxv > 1e-20 ? 127.0 / maxv : 0.0;
+    if (tid == 0u) s[t] = maxv > 1e-20 ? maxv / 127.0 : 1.0;
+    uint kw = pc.K >> 2;
+    uint qbase = t * kw;
+    for (uint wi = tid; wi < kw; wi += 256u) {
+        uint packed = 0u;
+        for (uint j = 0u; j < 4u; j++) {
+            uint k = (wi << 2) + j;
+            float v = a[base + k];
+            if (pc.use_scale != 0u) v *= uintBitsToFloat(w[pc.s_off + k]);
+            int qi = int(roundEven(v * inv));
+            if (qi < -127) qi = -127;
+            else if (qi > 127) qi = 127;
+            packed |= (uint(qi + 128) & 0xFFu) << (j * 8u);
+        }
+        q[qbase + wi] = packed;
+    }
+}
