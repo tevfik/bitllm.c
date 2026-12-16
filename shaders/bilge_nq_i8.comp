@@ -11,6 +11,7 @@ layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer Q { uint q[]; };
 layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
 layout(std430, set = 0, binding = 2) readonly buffer S { float s[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float b3[]; };
 layout(std430, set = 0, binding = 4) buffer C { float c[]; };
 layout(push_constant) uniform PC {
     uint M, N, K, words, b_off, s_off, flags;
@@ -31,6 +32,7 @@ void main() {
     bool in_range = n < pc.N;
     bool out_scale_on = (pc.flags & 1u) != 0u;
     bool residual = (pc.flags & 2u) != 0u;
+    bool silu_mul = (pc.flags & 4u) != 0u;
     uint mact = pc.M - m0;
     if (mact > BM) mact = BM;
     uint kw = pc.K >> 2;
@@ -99,15 +101,18 @@ void main() {
         int corr = 128 * (int(pc.K) - 2 * int(osum));
         float out_scale = (out_scale_on && in_range) ? uintBitsToFloat(w[pc.s_off + n]) : 1.0;
         if (in_range) {
-            float st; float v;
-            if (0u < mact) { st = s[m0 + 0u]; v = float(s0 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 0u) * pc.N + n]; c[(m0 + 0u) * pc.N + n] = v; }
-            if (1u < mact) { st = s[m0 + 1u]; v = float(s1 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 1u) * pc.N + n]; c[(m0 + 1u) * pc.N + n] = v; }
-            if (2u < mact) { st = s[m0 + 2u]; v = float(s2 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 2u) * pc.N + n]; c[(m0 + 2u) * pc.N + n] = v; }
-            if (3u < mact) { st = s[m0 + 3u]; v = float(s3 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 3u) * pc.N + n]; c[(m0 + 3u) * pc.N + n] = v; }
-            if (4u < mact) { st = s[m0 + 4u]; v = float(s4 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 4u) * pc.N + n]; c[(m0 + 4u) * pc.N + n] = v; }
-            if (5u < mact) { st = s[m0 + 5u]; v = float(s5 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 5u) * pc.N + n]; c[(m0 + 5u) * pc.N + n] = v; }
-            if (6u < mact) { st = s[m0 + 6u]; v = float(s6 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 6u) * pc.N + n]; c[(m0 + 6u) * pc.N + n] = v; }
-            if (7u < mact) { st = s[m0 + 7u]; v = float(s7 - corr) * st; if (out_scale_on) v *= out_scale; if (residual) v += c[(m0 + 7u) * pc.N + n]; c[(m0 + 7u) * pc.N + n] = v; }
+#define STORE_TOKEN(K, SV) do { \
+            if ((K) < mact) { \
+                uint idx = (m0 + (K)) * pc.N + n; \
+                float v = float((SV) - corr) * s[m0 + (K)]; \
+                if (out_scale_on) v *= out_scale; \
+                if (silu_mul) { float g = b3[idx]; v = (g / (1.0 + exp(-g))) * v; } \
+                if (residual) v += c[idx]; \
+                c[idx] = v; \
+            } } while (false)
+            STORE_TOKEN(0u, s0); STORE_TOKEN(1u, s1); STORE_TOKEN(2u, s2); STORE_TOKEN(3u, s3);
+            STORE_TOKEN(4u, s4); STORE_TOKEN(5u, s5); STORE_TOKEN(6u, s6); STORE_TOKEN(7u, s7);
+#undef STORE_TOKEN
         }
     }
 }

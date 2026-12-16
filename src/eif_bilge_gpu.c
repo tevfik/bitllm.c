@@ -102,7 +102,7 @@ static int gpu_ready(void)
         return 0;
     }
     const int ks[] = {EIF_GPU_K_BILGE_SCALE, EIF_GPU_K_BILGE_NQ, EIF_GPU_K_BILGE_RMSNORM, EIF_GPU_K_BILGE_ROPE,
-                      EIF_GPU_K_BILGE_ATTN, EIF_GPU_K_BILGE_SILU_MUL, EIF_GPU_K_BILGE_POOL_NORM};
+                      EIF_GPU_K_BILGE_ATTN, EIF_GPU_K_BILGE_POOL_NORM};
     for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
         if (!eif_gpu_kernel_available(&G.ctx, ks[i])) {
             fprintf(stderr, "eif_bilge: Vulkan kernel %d unavailable, using the CPU\n", ks[i]);
@@ -258,7 +258,6 @@ typedef struct { uint32_t M, N, K, words, b_off, s_off, flags; } nq_pc_t;
 typedef struct { float eps; uint32_t rows, dim, w_off; } rms_pc_t;
 typedef struct { float theta, factor, low, high, orig_max; uint32_t T, heads, head_dim; } rope_pc_t;
 typedef struct { float scale; uint32_t T, heads, kv_heads, head_dim; } attn_pc_t;
-typedef struct { uint32_t n; } silu_pc_t;
 typedef struct { uint32_t T, dim; } pool_pc_t;
 
 typedef struct { uint32_t K, s_off, use_scale; } quant_pc_t;
@@ -272,7 +271,7 @@ static int rec_quant(int T, eif_gpu_buf_t *A, uint32_t K, uint32_t s_off, uint32
     return 1;
 }
 
-static int rec_nq(int T, int l, int k, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint32_t residual)
+static int rec_nq(int T, int l, int k, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint32_t residual, uint32_t extra_flags)
 {
     nq_ref_t *r = &G.lin[l][k];
     uint32_t gy = (uint32_t)((T + 7) / 8);
@@ -284,8 +283,8 @@ static int rec_nq(int T, int l, int k, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint3
         if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_NQ_I8, b1, &p1, sizeof(p1), gx1, gy, 1)) return 0;
         eif_gpu_cmd_barrier(&G.ctx);
         if (!rec_quant(T, G.gmid, r->rank, 0u, 0u)) return 0;
-        nq_pc_t p2 = {(uint32_t)T, r->out, r->rank, r->words_rank, r->u_off, r->so_off, 1u | (residual ? 2u : 0u)};
-        eif_gpu_buf_t *b2[5] = {G.gq8, G.wbuf, G.gs8, NULL, C};
+        nq_pc_t p2 = {(uint32_t)T, r->out, r->rank, r->words_rank, r->u_off, r->so_off, 1u | (residual ? 2u : 0u) | extra_flags};
+        eif_gpu_buf_t *b2[5] = {G.gq8, G.wbuf, G.gs8, (extra_flags & 4u) ? G.ggate : NULL, C};
         uint32_t gx2 = (r->out + 63u) / 64u;
         if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_NQ_I8, b2, &p2, sizeof(p2), gx2, gy, 1)) return 0;
         eif_gpu_cmd_barrier(&G.ctx);
@@ -296,8 +295,8 @@ static int rec_nq(int T, int l, int k, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint3
     uint32_t gx1 = (r->rank + 63u) / 64u;
     if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_NQ, b1, &p1, sizeof(p1), gx1, gy, 1)) return 0;
     eif_gpu_cmd_barrier(&G.ctx);
-    nq_pc_t p2 = {(uint32_t)T, r->out, r->rank, r->words_rank, r->u_off, r->so_off, 1u | (residual ? 2u : 0u)};
-    eif_gpu_buf_t *b2[5] = {G.gmid, G.wbuf, NULL, NULL, C};
+    nq_pc_t p2 = {(uint32_t)T, r->out, r->rank, r->words_rank, r->u_off, r->so_off, 1u | (residual ? 2u : 0u) | extra_flags};
+    eif_gpu_buf_t *b2[5] = {G.gmid, G.wbuf, NULL, (extra_flags & 4u) ? G.ggate : NULL, C};
     uint32_t gx2 = (r->out + 63u) / 64u;
     if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_NQ, b2, &p2, sizeof(p2), gx2, gy, 1)) return 0;
     eif_gpu_cmd_barrier(&G.ctx);
@@ -334,16 +333,6 @@ static int rec_attn(int T)
     return 1;
 }
 
-static int rec_silu_mul(int n)
-{
-    silu_pc_t p = {(uint32_t)n};
-    eif_gpu_buf_t *b[5] = {G.ggate, G.gup, NULL, NULL, G.gh};
-    uint32_t gx = (uint32_t)(((uint32_t)n + 255u) / 256u);
-    if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_SILU_MUL, b, &p, sizeof(p), gx, 1, 1)) return 0;
-    eif_gpu_cmd_barrier(&G.ctx);
-    return 1;
-}
-
 static int rec_pool_norm(int T, int dim)
 {
     pool_pc_t p = {(uint32_t)T, (uint32_t)dim};
@@ -353,23 +342,22 @@ static int rec_pool_norm(int T, int dim)
 
 static int record_forward(eif_bilge_model_t *m, int T)
 {
-    int dim = m->dim, inter = m->inter_dim, nl = m->n_layers;
+    int dim = m->dim, nl = m->n_layers;
     if (!eif_gpu_cmd_begin(&G.ctx)) return 0;
     int ok = 1;
     for (int l = 0; l < nl && ok; l++) {
         ok = ok && rec_rms(T, dim, G.gx, G.gxb, G.norm_att[l]);
-        ok = ok && rec_nq(T, l, 0, G.gxb, G.gq, 0);
-        ok = ok && rec_nq(T, l, 1, G.gxb, G.gk, 0);
-        ok = ok && rec_nq(T, l, 2, G.gxb, G.gv, 0);
+        ok = ok && rec_nq(T, l, 0, G.gxb, G.gq, 0, 0);
+        ok = ok && rec_nq(T, l, 1, G.gxb, G.gk, 0, 0);
+        ok = ok && rec_nq(T, l, 2, G.gxb, G.gv, 0, 0);
         ok = ok && rec_rope(T, (int)G.n_heads, G.gq);
         ok = ok && rec_rope(T, (int)G.n_kv, G.gk);
         ok = ok && rec_attn(T);
-        ok = ok && rec_nq(T, l, 3, G.gxb, G.gx, 1);
+        ok = ok && rec_nq(T, l, 3, G.gxb, G.gx, 1, 0);
         ok = ok && rec_rms(T, dim, G.gx, G.gxb, G.norm_ffn[l]);
-        ok = ok && rec_nq(T, l, 4, G.gxb, G.ggate, 0);
-        ok = ok && rec_nq(T, l, 5, G.gxb, G.gup, 0);
-        ok = ok && rec_silu_mul(T * inter);
-        ok = ok && rec_nq(T, l, 6, G.gh, G.gx, 1);
+        ok = ok && rec_nq(T, l, 4, G.gxb, G.ggate, 0, 0);
+        ok = ok && rec_nq(T, l, 5, G.gxb, G.gh, 0, 4);
+        ok = ok && rec_nq(T, l, 6, G.gh, G.gx, 1, 0);
     }
     ok = ok && rec_rms(T, dim, G.gx, G.gxb, G.norm_out);
     ok = ok && rec_pool_norm(T, dim);

@@ -10,11 +10,13 @@
  * lanes and tokens are masked to zero and still take part in barrier().
  * Input is raw (unscaled); scale_pre at W[s_off + k] is applied while loading the tile.
  * flags: bit0 = stage U (multiply result by scale_post[n], input mid is used unscaled);
- *        bit1 = add to existing C. Stage V (bit0 clear) applies scale_pre to its raw input.
+ *        bit1 = add to existing C; bit2 = multiply by silu(b3[i]) (fused SwiGLU gate).
+ *        Stage V (bit0 clear) applies scale_pre to its raw input.
  */
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
 layout(std430, set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B3 { float b3[]; };
 layout(std430, set = 0, binding = 4) buffer C { float c[]; };
 
 layout(push_constant) uniform PC {
@@ -37,6 +39,7 @@ void main() {
     bool in_range = n < pc.N;               /* lanes past N must still reach barrier() */
     bool out_scale_on = (pc.flags & 1u) != 0u;
     bool residual = (pc.flags & 2u) != 0u;
+    bool silu_mul = (pc.flags & 4u) != 0u;
     uint mact = pc.M - m0;
     if (mact > BM) mact = BM;
     vec4 acc0 = vec4(0.0);
@@ -92,9 +95,14 @@ void main() {
         for (int bm = 0; bm < BM; bm++) {
             uint m = m0 + uint(bm);
             if (in_range && m < pc.M) {
+                uint ci = m * pc.N + n;
                 float v = s[bm] * out_scale;
-                if (residual) v += c[m * pc.N + n];
-                c[m * pc.N + n] = v;
+                if (silu_mul) {
+                    float g = b3[ci];
+                    v = (g / (1.0 + exp(-g))) * v;
+                }
+                if (residual) v += c[ci];
+                c[ci] = v;
             }
         }
     }
