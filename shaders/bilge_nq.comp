@@ -8,8 +8,9 @@
  * chunks: every thread loads one k position of all 8 tokens (coalesced across tid), so the
  * inner bit loop reads warp-uniform shared values instead of global memory. Out-of-range
  * lanes and tokens are masked to zero and still take part in barrier().
- * Input is pre-scaled by bilge_scale (scale_pre applied once per token/input dim).
- * flags: bit0 = multiply result by scale_post[n] (stage U); bit1 = add to existing C.
+ * Input is raw (unscaled); scale_pre at W[s_off + k] is applied while loading the tile.
+ * flags: bit0 = stage U (multiply result by scale_post[n], input mid is used unscaled);
+ *        bit1 = add to existing C. Stage V (bit0 clear) applies scale_pre to its raw input.
  */
 layout(local_size_x = 256) in;
 layout(std430, set = 0, binding = 0) readonly buffer A { float a[]; };
@@ -48,11 +49,14 @@ void main() {
             float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
             uint kk = kbase + tid;
             if (kk < pc.K) {
+                /* scale_pre is applied here, so callers pass raw activations and
+                 * the separate bilge_scale pass before each linear disappears. */
+                float sp = out_scale_on ? 1.0 : uintBitsToFloat(w[pc.s_off + kk]);
                 uint m = g << 2;
-                if (m + 0u < mact) v0 = a[(m0 + m + 0u) * pc.K + kk];
-                if (m + 1u < mact) v1 = a[(m0 + m + 1u) * pc.K + kk];
-                if (m + 2u < mact) v2 = a[(m0 + m + 2u) * pc.K + kk];
-                if (m + 3u < mact) v3 = a[(m0 + m + 3u) * pc.K + kk];
+                if (m + 0u < mact) v0 = a[(m0 + m + 0u) * pc.K + kk] * sp;
+                if (m + 1u < mact) v1 = a[(m0 + m + 1u) * pc.K + kk] * sp;
+                if (m + 2u < mact) v2 = a[(m0 + m + 2u) * pc.K + kk] * sp;
+                if (m + 3u < mact) v3 = a[(m0 + m + 3u) * pc.K + kk] * sp;
             }
             shA[g][tid] = vec4(v0, v1, v2, v3);
         }

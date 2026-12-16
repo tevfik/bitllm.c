@@ -261,18 +261,6 @@ static int rec_nq(int T, int l, int k, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint3
     return 1;
 }
 
-typedef struct { uint32_t K, s_off; } scale_pc_t;
-
-static int rec_scale(int T, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint32_t K, uint32_t s_off)
-{
-    scale_pc_t p = {K, s_off};
-    eif_gpu_buf_t *b[5] = {A, G.wbuf, NULL, NULL, C};
-    uint32_t gx = (K + 255u) / 256u;
-    if (!eif_gpu_cmd_dispatch(&G.ctx, EIF_GPU_K_BILGE_SCALE, b, &p, sizeof(p), gx, (uint32_t)T, 1)) return 0;
-    eif_gpu_cmd_barrier(&G.ctx);
-    return 1;
-}
-
 static int rec_rms(int T, int dim, eif_gpu_buf_t *A, eif_gpu_buf_t *C, uint32_t w_off)
 {
     rms_pc_t p = {G.eps, (uint32_t)T, (uint32_t)dim, w_off};
@@ -327,24 +315,17 @@ static int record_forward(eif_bilge_model_t *m, int T)
     int ok = 1;
     for (int l = 0; l < nl && ok; l++) {
         ok = ok && rec_rms(T, dim, G.gx, G.gxb, G.norm_att[l]);
-        ok = ok && rec_scale(T, G.gxb, G.gxs, (uint32_t)dim, G.lin[l][0].sp_off);
-        ok = ok && rec_nq(T, l, 0, G.gxs, G.gq, 0);
-        ok = ok && rec_scale(T, G.gxb, G.gxs, (uint32_t)dim, G.lin[l][1].sp_off);
-        ok = ok && rec_nq(T, l, 1, G.gxs, G.gk, 0);
-        ok = ok && rec_scale(T, G.gxb, G.gxs, (uint32_t)dim, G.lin[l][2].sp_off);
-        ok = ok && rec_nq(T, l, 2, G.gxs, G.gv, 0);
+        ok = ok && rec_nq(T, l, 0, G.gxb, G.gq, 0);
+        ok = ok && rec_nq(T, l, 1, G.gxb, G.gk, 0);
+        ok = ok && rec_nq(T, l, 2, G.gxb, G.gv, 0);
         ok = ok && rec_rope(T, (int)G.n_heads, G.gq);
         ok = ok && rec_rope(T, (int)G.n_kv, G.gk);
         ok = ok && rec_attn(T);
-        ok = ok && rec_scale(T, G.gxb, G.gxs, (uint32_t)dim, G.lin[l][3].sp_off);
-        ok = ok && rec_nq(T, l, 3, G.gxs, G.gx, 1);
+        ok = ok && rec_nq(T, l, 3, G.gxb, G.gx, 1);
         ok = ok && rec_rms(T, dim, G.gx, G.gxb, G.norm_ffn[l]);
-        ok = ok && rec_scale(T, G.gxb, G.gxs, (uint32_t)dim, G.lin[l][4].sp_off);
-        ok = ok && rec_nq(T, l, 4, G.gxs, G.ggate, 0);
-        ok = ok && rec_scale(T, G.gxb, G.gxs, (uint32_t)dim, G.lin[l][5].sp_off);
-        ok = ok && rec_nq(T, l, 5, G.gxs, G.gup, 0);
+        ok = ok && rec_nq(T, l, 4, G.gxb, G.ggate, 0);
+        ok = ok && rec_nq(T, l, 5, G.gxb, G.gup, 0);
         ok = ok && rec_silu_mul(T * inter);
-        ok = ok && rec_scale(T, G.gh, G.gh, (uint32_t)inter, G.lin[l][6].sp_off);
         ok = ok && rec_nq(T, l, 6, G.gh, G.gx, 1);
     }
     ok = ok && rec_rms(T, dim, G.gx, G.gxb, G.norm_out);
