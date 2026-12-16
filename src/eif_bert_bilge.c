@@ -22,6 +22,19 @@
 
 /* int8 sign tables for the VNNI / AVX2 int8 activation path:
  * packed bit 0 -> +1, bit 1 -> -1; activations are quantized to u8 s.t. q = round(x/sx) + 128. */
+/* (a * b) * c with the intermediate product rounded first, so -ffast-math
+ * cannot reassociate the per-output scale into a different rounding order. */
+static inline float bilge_mul3(float a, float b, float c)
+{
+    float bc = b * c;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __asm__("" : "+x"(bc));
+#elif defined(__GNUC__) && defined(__aarch64__)
+    __asm__("" : "+w"(bc));
+#endif
+    return a * bc;
+}
+
 static int8_t BILGE_S8[256][8] __attribute__((aligned(8)));
 static int bilge_signs_ready = 0;
 #if defined(EIF_ARCH_X86_64)
@@ -71,6 +84,27 @@ static inline int bilge_expand_row(const uint32_t *w, int nw, int8_t *out)
 }
 
 #if defined(EIF_ARCH_X86_64)
+/* Same result as bilge_expand_row, one 32-byte store per packed word. */
+static inline int bilge_expand_row_avx2(const uint32_t *w, int nw, int8_t *out)
+{
+    int ones = 0;
+    for (int wi = 0; wi < nw; wi++) {
+        uint32_t word = w[wi];
+        ones += __builtin_popcount(word);
+        __m128i lo_pair = _mm_unpacklo_epi64(
+            _mm_loadl_epi64((const __m128i *)BILGE_S8[ word        & 0xFFu]),
+            _mm_loadl_epi64((const __m128i *)BILGE_S8[(word >> 8)  & 0xFFu]));
+        __m128i hi_pair = _mm_unpacklo_epi64(
+            _mm_loadl_epi64((const __m128i *)BILGE_S8[(word >> 16) & 0xFFu]),
+            _mm_loadl_epi64((const __m128i *)BILGE_S8[(word >> 24) & 0xFFu]));
+        __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_pair), hi_pair, 1);
+        _mm256_storeu_si256((__m256i *)(out + (size_t)wi * 32), v);
+    }
+    return ones;
+}
+#endif
+
+#if defined(EIF_ARCH_X86_64)
 __attribute__((target("avx2,fma,avxvnni")))
 static int32_t bilge_dot_exp_vnni(const int8_t *w, const uint8_t *xq, int nw)
 {
@@ -94,6 +128,75 @@ static int32_t bilge_dot_exp_vnni(const int8_t *w, const uint8_t *xq, int nw)
     return bilge_hsum_i32(a0);
 }
 
+/* Two packed activation rows against the same expanded weight row. */
+__attribute__((target("avx2,fma,avxvnni")))
+static void bilge_dot_exp_x2_vnni(const int8_t *w, const uint8_t *x0, const uint8_t *x1, int nw,
+                                  int32_t *d0, int32_t *d1)
+{
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+    int wi = 0;
+    for (; wi + 1 < nw; wi += 2) {
+        const int8_t *s = w + (size_t)wi * 32;
+        const uint8_t *p0 = x0 + (size_t)wi * 32, *p1 = x1 + (size_t)wi * 32;
+        __m256i w0 = _mm256_loadu_si256((const __m256i *)s);
+        __m256i w1 = _mm256_loadu_si256((const __m256i *)(s + 32));
+        a0 = _mm256_dpbusd_epi32(a0, _mm256_loadu_si256((const __m256i *)p0), w0);
+        b0 = _mm256_dpbusd_epi32(b0, _mm256_loadu_si256((const __m256i *)p1), w0);
+        a1 = _mm256_dpbusd_epi32(a1, _mm256_loadu_si256((const __m256i *)(p0 + 32)), w1);
+        b1 = _mm256_dpbusd_epi32(b1, _mm256_loadu_si256((const __m256i *)(p1 + 32)), w1);
+    }
+    if (wi < nw) {
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + (size_t)wi * 32));
+        a0 = _mm256_dpbusd_epi32(a0, _mm256_loadu_si256((const __m256i *)(x0 + (size_t)wi * 32)), wv);
+        b0 = _mm256_dpbusd_epi32(b0, _mm256_loadu_si256((const __m256i *)(x1 + (size_t)wi * 32)), wv);
+    }
+    *d0 = bilge_hsum_i32(_mm256_add_epi32(a0, a1));
+    *d1 = bilge_hsum_i32(_mm256_add_epi32(b0, b1));
+}
+
+/* Four packed activation rows against the same expanded weight row. */
+__attribute__((target("avx2,fma,avxvnni")))
+static void bilge_dot_exp_x4_vnni(const int8_t *w, const uint8_t *x0, const uint8_t *x1,
+                                  const uint8_t *x2, const uint8_t *x3, int nw, int32_t *d)
+{
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+    __m256i c0 = _mm256_setzero_si256(), c1 = _mm256_setzero_si256();
+    __m256i e0 = _mm256_setzero_si256(), e1 = _mm256_setzero_si256();
+    int wi = 0;
+    for (; wi + 1 < nw; wi += 2) {
+        const int8_t *s = w + (size_t)wi * 32;
+        __m256i w0 = _mm256_loadu_si256((const __m256i *)s);
+        __m256i w1 = _mm256_loadu_si256((const __m256i *)(s + 32));
+        const uint8_t *p;
+        p = x0 + (size_t)wi * 32;
+        a0 = _mm256_dpbusd_epi32(a0, _mm256_loadu_si256((const __m256i *)p), w0);
+        a1 = _mm256_dpbusd_epi32(a1, _mm256_loadu_si256((const __m256i *)(p + 32)), w1);
+        p = x1 + (size_t)wi * 32;
+        b0 = _mm256_dpbusd_epi32(b0, _mm256_loadu_si256((const __m256i *)p), w0);
+        b1 = _mm256_dpbusd_epi32(b1, _mm256_loadu_si256((const __m256i *)(p + 32)), w1);
+        p = x2 + (size_t)wi * 32;
+        c0 = _mm256_dpbusd_epi32(c0, _mm256_loadu_si256((const __m256i *)p), w0);
+        c1 = _mm256_dpbusd_epi32(c1, _mm256_loadu_si256((const __m256i *)(p + 32)), w1);
+        p = x3 + (size_t)wi * 32;
+        e0 = _mm256_dpbusd_epi32(e0, _mm256_loadu_si256((const __m256i *)p), w0);
+        e1 = _mm256_dpbusd_epi32(e1, _mm256_loadu_si256((const __m256i *)(p + 32)), w1);
+    }
+    if (wi < nw) {
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + (size_t)wi * 32));
+        size_t off = (size_t)wi * 32;
+        a0 = _mm256_dpbusd_epi32(a0, _mm256_loadu_si256((const __m256i *)(x0 + off)), wv);
+        b0 = _mm256_dpbusd_epi32(b0, _mm256_loadu_si256((const __m256i *)(x1 + off)), wv);
+        c0 = _mm256_dpbusd_epi32(c0, _mm256_loadu_si256((const __m256i *)(x2 + off)), wv);
+        e0 = _mm256_dpbusd_epi32(e0, _mm256_loadu_si256((const __m256i *)(x3 + off)), wv);
+    }
+    d[0] = bilge_hsum_i32(_mm256_add_epi32(a0, a1));
+    d[1] = bilge_hsum_i32(_mm256_add_epi32(b0, b1));
+    d[2] = bilge_hsum_i32(_mm256_add_epi32(c0, c1));
+    d[3] = bilge_hsum_i32(_mm256_add_epi32(e0, e1));
+}
+
 static int32_t bilge_dot_exp_avx2(const int8_t *w, const uint8_t *xq, int nw)
 {
     __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
@@ -114,9 +217,96 @@ static int32_t bilge_dot_exp_avx2(const int8_t *w, const uint8_t *xq, int nw)
     }
     return bilge_hsum_i32(_mm256_add_epi32(a0, a1));
 }
+/* Register-only row kernels: expand each packed word straight into a vector
+ * register and dot it with the activated row, without writing wbuf. Used for
+ * the short-call (query) path where a row is consumed once. */
+static inline __m256i bilge_word_signs(uint32_t word)
+{
+    __m128i lo_pair = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i *)BILGE_S8[ word        & 0xFFu]),
+        _mm_loadl_epi64((const __m128i *)BILGE_S8[(word >> 8)  & 0xFFu]));
+    __m128i hi_pair = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i *)BILGE_S8[(word >> 16) & 0xFFu]),
+        _mm_loadl_epi64((const __m128i *)BILGE_S8[(word >> 24) & 0xFFu]));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo_pair), hi_pair, 1);
+}
+
+__attribute__((target("avx2,fma,avxvnni")))
+static int32_t bilge_dot_packed_vnni(const uint32_t *w, int nw, const uint8_t *xq)
+{
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+    int ones = 0, wi = 0;
+    for (; wi + 3 < nw; wi += 4) {
+        uint32_t w0 = w[wi], w1 = w[wi + 1], w2 = w[wi + 2], w3 = w[wi + 3];
+        ones += __builtin_popcount(w0) + __builtin_popcount(w1)
+              + __builtin_popcount(w2) + __builtin_popcount(w3);
+        const uint8_t *x = xq + (size_t)wi * 32;
+        a0 = _mm256_dpbusd_epi32(a0, _mm256_loadu_si256((const __m256i *)(x)),      bilge_word_signs(w0));
+        a1 = _mm256_dpbusd_epi32(a1, _mm256_loadu_si256((const __m256i *)(x + 32)), bilge_word_signs(w1));
+        a2 = _mm256_dpbusd_epi32(a2, _mm256_loadu_si256((const __m256i *)(x + 64)), bilge_word_signs(w2));
+        a3 = _mm256_dpbusd_epi32(a3, _mm256_loadu_si256((const __m256i *)(x + 96)), bilge_word_signs(w3));
+    }
+    for (; wi < nw; wi++) {
+        ones += __builtin_popcount(w[wi]);
+        a0 = _mm256_dpbusd_epi32(a0,
+            _mm256_loadu_si256((const __m256i *)(xq + (size_t)wi * 32)), bilge_word_signs(w[wi]));
+    }
+    a0 = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+    return bilge_hsum_i32(a0) - 128 * (nw * 32 - 2 * ones);
+}
+
+__attribute__((target("avx2,fma")))
+static int32_t bilge_dot_packed_avx2(const uint32_t *w, int nw, const uint8_t *xq)
+{
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i ones16 = _mm256_set1_epi16(1);
+    int ones = 0, wi = 0;
+    for (; wi + 1 < nw; wi += 2) {
+        uint32_t w0 = w[wi], w1 = w[wi + 1];
+        ones += __builtin_popcount(w0) + __builtin_popcount(w1);
+        const uint8_t *x = xq + (size_t)wi * 32;
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i *)(x)), bilge_word_signs(w0)), ones16));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i *)(x + 32)), bilge_word_signs(w1)), ones16));
+    }
+    for (; wi < nw; wi++) {
+        ones += __builtin_popcount(w[wi]);
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i *)(xq + (size_t)wi * 32)),
+            bilge_word_signs(w[wi])), ones16));
+    }
+    return bilge_hsum_i32(_mm256_add_epi32(a0, a1)) - 128 * (nw * 32 - 2 * ones);
+}
 #endif /* EIF_ARCH_X86_64 */
 
-static int32_t bilge_dot_exp_scalar(const int8_t *w, const uint8_t *xq, int nw)
+__attribute__((unused)) static int32_t bilge_dot_packed_scalar(const uint32_t *w, int nw, const uint8_t *xq)
+{
+    int32_t acc = 0;
+    for (int wi = 0; wi < nw; wi++) {
+        uint32_t word = w[wi];
+        int32_t base = wi * 32;
+        for (int b = 0; b < 32; b++) {
+            int32_t x = (int32_t)xq[base + b] - 128;
+            acc += ((word >> b) & 1u) ? -x : x;
+        }
+    }
+    return acc;
+}
+
+static inline int32_t bilge_dot_packed(const uint32_t *w, int nw, const uint8_t *xq)
+{
+#if defined(EIF_ARCH_X86_64)
+    if (bilge_has_vnni) return bilge_dot_packed_vnni(w, nw, xq);
+    return bilge_dot_packed_avx2(w, nw, xq);
+#else
+    return bilge_dot_packed_scalar(w, nw, xq);
+#endif
+}
+
+
+__attribute__((unused)) static int32_t bilge_dot_exp_scalar(const int8_t *w, const uint8_t *xq, int nw)
 {
     int32_t acc = 0;
     int n = nw * 32;
@@ -171,74 +361,153 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
                             uint8_t *q1, float *s1, uint8_t *q2, float *s2, float *mid)
 {
     int in = L->in, out = L->out, rank = L->rank;
-
-    #pragma omp parallel for schedule(static)
-    for (int t = 0; t < T; t++) {
-        const float *x = X + (size_t)t * in;
-        float mx = 0.0f;
-        for (int d = 0; d < in; d++) {
-            float v = x[d] * L->scale_pre[d];
-            float a = fabsf(v);
-            if (a > mx) mx = a;
-        }
-        float inv = mx > 1e-20f ? 127.0f / mx : 0.0f;
-        s1[t] = mx > 1e-20f ? mx / 127.0f : 1.0f;
-        uint8_t *q = q1 + (size_t)t * in;
-        for (int d = 0; d < in; d++) {
-            float v = x[d] * L->scale_pre[d] * inv;
-            int qi = (int)lrintf(v);
-            if (qi < -127) qi = -127;
-            else if (qi > 127) qi = 127;
-            q[d] = (uint8_t)(qi + 128);
-        }
-    }
+    /* One parallel region for the whole layer: the four stages run in order
+     * with implicit worksharing barriers, instead of spawning a team for each
+     * stage. Short calls fuse expansion into the dot; longer calls expand each
+     * row once into wbuf and reuse it across tokens. */
+    const int fused = (T <= 2);
 
     #pragma omp parallel
     {
         int8_t wbuf[8192];
+
+        #pragma omp for schedule(static)
+        for (int t = 0; t < T; t++) {
+            const float *x = X + (size_t)t * in;
+            float mx = 0.0f;
+            for (int d = 0; d < in; d++) {
+                float v = x[d] * L->scale_pre[d];
+                float a = fabsf(v);
+                if (a > mx) mx = a;
+            }
+            float inv = mx > 1e-20f ? 127.0f / mx : 0.0f;
+            s1[t] = mx > 1e-20f ? mx / 127.0f : 1.0f;
+            uint8_t *q = q1 + (size_t)t * in;
+            for (int d = 0; d < in; d++) {
+                float v = x[d] * L->scale_pre[d] * inv;
+                int qi = (int)lrintf(v);
+                if (qi < -127) qi = -127;
+                else if (qi > 127) qi = 127;
+                q[d] = (uint8_t)(qi + 128);
+            }
+        }
+
         #pragma omp for schedule(static)
         for (int r = 0; r < rank; r++) {
             const uint32_t *vrow = L->V + (size_t)r * L->words_in;
-            int ones = bilge_expand_row(vrow, L->words_in, wbuf);
-            int32_t corr = 128 * (in - 2 * ones);
-            for (int t = 0; t < T; t++) {
-                int32_t d = bilge_dot_exp(wbuf, q1 + (size_t)t * in, L->words_in) - corr;
-                mid[(size_t)t * rank + r] = (float)d * s1[t];
+            if (fused) {
+                for (int t = 0; t < T; t++) {
+                    int32_t d = bilge_dot_packed(vrow, L->words_in, q1 + (size_t)t * in);
+                    mid[(size_t)t * rank + r] = (float)d * s1[t];
+                }
+            } else {
+#if defined(EIF_ARCH_X86_64)
+                if (bilge_has_vnni) {
+                    int ones = bilge_expand_row_avx2(vrow, L->words_in, wbuf);
+                    int32_t corr = 128 * (in - 2 * ones);
+                    int t = 0;
+                    while (t + 3 < T) {
+                        int32_t d[4];
+                        bilge_dot_exp_x4_vnni(wbuf, q1 + (size_t)t * in, q1 + (size_t)(t + 1) * in,
+                                              q1 + (size_t)(t + 2) * in, q1 + (size_t)(t + 3) * in,
+                                              L->words_in, d);
+                        mid[(size_t)t * rank + r] = (float)(d[0] - corr) * s1[t];
+                        mid[(size_t)(t + 1) * rank + r] = (float)(d[1] - corr) * s1[t + 1];
+                        mid[(size_t)(t + 2) * rank + r] = (float)(d[2] - corr) * s1[t + 2];
+                        mid[(size_t)(t + 3) * rank + r] = (float)(d[3] - corr) * s1[t + 3];
+                        t += 4;
+                    }
+                    if (t + 1 < T) {
+                        int32_t d0, d1;
+                        bilge_dot_exp_x2_vnni(wbuf, q1 + (size_t)t * in, q1 + (size_t)(t + 1) * in,
+                                              L->words_in, &d0, &d1);
+                        float dq0 = (float)(d0 - corr), dq1 = (float)(d1 - corr);
+                        mid[(size_t)t * rank + r] = dq0 * s1[t];
+                        mid[(size_t)(t + 1) * rank + r] = dq1 * s1[t + 1];
+                        t += 2;
+                    }
+                    if (t < T) {
+                        float dq = (float)(bilge_dot_exp(wbuf, q1 + (size_t)t * in, L->words_in) - corr);
+                        mid[(size_t)t * rank + r] = dq * s1[t];
+                    }
+                } else
+#endif
+                {
+                    int ones = bilge_expand_row(vrow, L->words_in, wbuf);
+                    int32_t corr = 128 * (in - 2 * ones);
+                    for (int t = 0; t < T; t++) {
+                        int32_t d = bilge_dot_exp(wbuf, q1 + (size_t)t * in, L->words_in) - corr;
+                        mid[(size_t)t * rank + r] = (float)d * s1[t];
+                    }
+                }
             }
         }
-    }
 
-    #pragma omp parallel for schedule(static)
-    for (int t = 0; t < T; t++) {
-        const float *m = mid + (size_t)t * rank;
-        float mx = 0.0f;
-        for (int r = 0; r < rank; r++) {
-            float a = fabsf(m[r]);
-            if (a > mx) mx = a;
+        #pragma omp for schedule(static)
+        for (int t = 0; t < T; t++) {
+            const float *m = mid + (size_t)t * rank;
+            float mx = 0.0f;
+            for (int r = 0; r < rank; r++) {
+                float a = fabsf(m[r]);
+                if (a > mx) mx = a;
+            }
+            float inv = mx > 1e-20f ? 127.0f / mx : 0.0f;
+            s2[t] = mx > 1e-20f ? mx / 127.0f : 1.0f;
+            uint8_t *q = q2 + (size_t)t * rank;
+            for (int r = 0; r < rank; r++) {
+                int qi = (int)lrintf(m[r] * inv);
+                if (qi < -127) qi = -127;
+                else if (qi > 127) qi = 127;
+                q[r] = (uint8_t)(qi + 128);
+            }
         }
-        float inv = mx > 1e-20f ? 127.0f / mx : 0.0f;
-        s2[t] = mx > 1e-20f ? mx / 127.0f : 1.0f;
-        uint8_t *q = q2 + (size_t)t * rank;
-        for (int r = 0; r < rank; r++) {
-            int qi = (int)lrintf(m[r] * inv);
-            if (qi < -127) qi = -127;
-            else if (qi > 127) qi = 127;
-            q[r] = (uint8_t)(qi + 128);
-        }
-    }
 
-    #pragma omp parallel
-    {
-        int8_t wbuf[8192];
         #pragma omp for schedule(static)
         for (int o = 0; o < out; o++) {
             const uint32_t *urow = L->U + (size_t)o * L->words_rank;
-            int ones = bilge_expand_row(urow, L->words_rank, wbuf);
-            int32_t corr = 128 * (rank - 2 * ones);
             float sp = L->scale_post[o];
-            for (int t = 0; t < T; t++) {
-                int32_t d = bilge_dot_exp(wbuf, q2 + (size_t)t * rank, L->words_rank) - corr;
-                Y[(size_t)t * out + o] = sp * s2[t] * (float)d;
+            if (fused) {
+                for (int t = 0; t < T; t++) {
+                    int32_t d = bilge_dot_packed(urow, L->words_rank, q2 + (size_t)t * rank);
+                    Y[(size_t)t * out + o] = sp * s2[t] * (float)d;
+                }
+            } else {
+#if defined(EIF_ARCH_X86_64)
+                if (bilge_has_vnni) {
+                    int ones = bilge_expand_row_avx2(urow, L->words_rank, wbuf);
+                    int32_t corr = 128 * (rank - 2 * ones);
+                    int t = 0;
+                    while (t + 3 < T) {
+                        int32_t d[4];
+                        bilge_dot_exp_x4_vnni(wbuf, q2 + (size_t)t * rank, q2 + (size_t)(t + 1) * rank,
+                                              q2 + (size_t)(t + 2) * rank, q2 + (size_t)(t + 3) * rank,
+                                              L->words_rank, d);
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(d[0] - corr));
+                        Y[(size_t)(t + 1) * out + o] = bilge_mul3(sp, s2[t + 1], (float)(d[1] - corr));
+                        Y[(size_t)(t + 2) * out + o] = bilge_mul3(sp, s2[t + 2], (float)(d[2] - corr));
+                        Y[(size_t)(t + 3) * out + o] = bilge_mul3(sp, s2[t + 3], (float)(d[3] - corr));
+                        t += 4;
+                    }
+                    if (t + 1 < T) {
+                        int32_t d0, d1;
+                        bilge_dot_exp_x2_vnni(wbuf, q2 + (size_t)t * rank, q2 + (size_t)(t + 1) * rank,
+                                              L->words_rank, &d0, &d1);
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(d0 - corr));
+                        Y[(size_t)(t + 1) * out + o] = bilge_mul3(sp, s2[t + 1], (float)(d1 - corr));
+                        t += 2;
+                    }
+                    if (t < T)
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(bilge_dot_exp(wbuf, q2 + (size_t)t * rank, L->words_rank) - corr));
+                } else
+#endif
+                {
+                    int ones = bilge_expand_row(urow, L->words_rank, wbuf);
+                    int32_t corr = 128 * (rank - 2 * ones);
+                    for (int t = 0; t < T; t++) {
+                        int32_t d = bilge_dot_exp(wbuf, q2 + (size_t)t * rank, L->words_rank) - corr;
+                        Y[(size_t)t * out + o] = sp * s2[t] * (float)d;
+                    }
+                }
             }
         }
     }
