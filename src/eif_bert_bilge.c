@@ -471,7 +471,7 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
             if (fused) {
                 for (int t = 0; t < T; t++) {
                     int32_t d = bilge_dot_packed(urow, L->words_rank, q2 + (size_t)t * rank);
-                    Y[(size_t)t * out + o] = sp * s2[t] * (float)d;
+                    Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)d);
                 }
             } else {
 #if defined(EIF_ARCH_X86_64)
@@ -507,7 +507,7 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
                     int32_t corr = 128 * (rank - 2 * ones);
                     for (int t = 0; t < T; t++) {
                         int32_t d = bilge_dot_exp(wbuf, q2 + (size_t)t * rank, L->words_rank) - corr;
-                        Y[(size_t)t * out + o] = sp * s2[t] * (float)d;
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)d);
                     }
                 }
             }
