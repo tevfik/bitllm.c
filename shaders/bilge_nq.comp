@@ -1,8 +1,13 @@
 #version 450
 /* Bilge NanoQuant low-rank binary linear (word-major transposed weights).
- * Workgroup = 256 threads = 4 warps x 64 lanes; each lane owns one output row n and a tile of BM=8
- * tokens; the 4 warps split the K words between them and reduce via shared memory.
- * Weight loads W[wi * N + n] are coalesced across lanes; x / scale_pre loads are warp-uniform.
+ * Workgroup = 256 threads = 4 warps x 64 lanes; each lane owns one output row n and a tile of
+ * BM=8 tokens; the 4 warps split the K words between them and reduce via shared memory.
+ * Weight loads W[wi * N + n] are coalesced across lanes.
+ *
+ * Activations for the 8-token tile are staged in shared memory in BK=256 (8 packed words)
+ * chunks: every thread loads one k position of all 8 tokens (coalesced across tid), so the
+ * inner bit loop reads warp-uniform shared values instead of global memory. Out-of-range
+ * lanes and tokens are masked to zero and still take part in barrier().
  * Input is pre-scaled by bilge_scale (scale_pre applied once per token/input dim).
  * flags: bit0 = multiply result by scale_post[n] (stage U); bit1 = add to existing C.
  */
@@ -16,7 +21,9 @@ layout(push_constant) uniform PC {
 } pc;
 
 #define BM 8
+#define BK 256
 #define KSPLIT 4
+shared vec4 shA[2][BK];
 shared float red[KSPLIT][BM][64];
 
 void main() {
@@ -26,42 +33,50 @@ void main() {
     uint n = gl_WorkGroupID.x * 64u + lane;
     uint m0 = gl_WorkGroupID.y * BM;
     if (m0 >= pc.M) return;                 /* workgroup-uniform: all lanes exit */
-    bool in_range = n < pc.N;                 /* lanes past N must still reach barrier() */
+    bool in_range = n < pc.N;               /* lanes past N must still reach barrier() */
     bool out_scale_on = (pc.flags & 1u) != 0u;
     bool residual = (pc.flags & 2u) != 0u;
     uint mact = pc.M - m0;
     if (mact > BM) mact = BM;
-    bool full = (mact == 8u);
-    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
     uint wrow = pc.b_off + min(n, pc.N - 1u);
-    for (uint wi = warp; wi < pc.words; wi += KSPLIT) {
-        uint word = in_range ? w[wrow + wi * pc.N] : 0u;
-        uint kb = wi << 5;
-        for (uint b = 0u; b < 32u; b++) {
-            uint kk = kb + b;
-            float mul = ((word >> b) & 1u) != 0u ? -1.0 : 1.0;
-            if (full) {
-                a0 += mul * a[(m0 + 0u) * pc.K + kk];
-                a1 += mul * a[(m0 + 1u) * pc.K + kk];
-                a2 += mul * a[(m0 + 2u) * pc.K + kk];
-                a3 += mul * a[(m0 + 3u) * pc.K + kk];
-                a4 += mul * a[(m0 + 4u) * pc.K + kk];
-                a5 += mul * a[(m0 + 5u) * pc.K + kk];
-                a6 += mul * a[(m0 + 6u) * pc.K + kk];
-                a7 += mul * a[(m0 + 7u) * pc.K + kk];
-            } else {
-                if (mact > 0u) a0 += mul * a[(m0 + 0u) * pc.K + kk];
-                if (mact > 1u) a1 += mul * a[(m0 + 1u) * pc.K + kk];
-                if (mact > 2u) a2 += mul * a[(m0 + 2u) * pc.K + kk];
-                if (mact > 3u) a3 += mul * a[(m0 + 3u) * pc.K + kk];
-                if (mact > 4u) a4 += mul * a[(m0 + 4u) * pc.K + kk];
-                if (mact > 5u) a5 += mul * a[(m0 + 5u) * pc.K + kk];
-                if (mact > 6u) a6 += mul * a[(m0 + 6u) * pc.K + kk];
+
+    for (uint wbase = 0u; wbase < pc.words; wbase += 8u) {
+        uint kbase = wbase << 5;
+        for (uint g = 0u; g < 2u; g++) {
+            float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+            uint kk = kbase + tid;
+            if (kk < pc.K) {
+                uint m = g << 2;
+                if (m + 0u < mact) v0 = a[(m0 + m + 0u) * pc.K + kk];
+                if (m + 1u < mact) v1 = a[(m0 + m + 1u) * pc.K + kk];
+                if (m + 2u < mact) v2 = a[(m0 + m + 2u) * pc.K + kk];
+                if (m + 3u < mact) v3 = a[(m0 + m + 3u) * pc.K + kk];
+            }
+            shA[g][tid] = vec4(v0, v1, v2, v3);
+        }
+        barrier();
+        for (uint t = 0u; t < 2u; t++) {
+            uint wi = wbase + warp + t * KSPLIT;
+            if (wi < pc.words) {
+                uint word = in_range ? w[wrow + wi * pc.N] : 0u;
+                uint kb = (wi - wbase) << 5;
+                for (uint b = 0u; b < 32u; b++) {
+                    float mul = (word & 1u) != 0u ? -1.0 : 1.0;
+                    word >>= 1;
+                    acc0 = fma(vec4(mul), shA[0][kb + b], acc0);
+                    acc1 = fma(vec4(mul), shA[1][kb + b], acc1);
+                }
             }
         }
+        barrier();
     }
-    red[warp][0][lane] = a0; red[warp][1][lane] = a1; red[warp][2][lane] = a2; red[warp][3][lane] = a3;
-    red[warp][4][lane] = a4; red[warp][5][lane] = a5; red[warp][6][lane] = a6; red[warp][7][lane] = a7;
+
+    red[warp][0][lane] = acc0.x; red[warp][1][lane] = acc0.y;
+    red[warp][2][lane] = acc0.z; red[warp][3][lane] = acc0.w;
+    red[warp][4][lane] = acc1.x; red[warp][5][lane] = acc1.y;
+    red[warp][6][lane] = acc1.z; red[warp][7][lane] = acc1.w;
     barrier();
     if (warp == 0u) {
         float s[8];
