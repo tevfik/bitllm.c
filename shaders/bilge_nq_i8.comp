@@ -17,7 +17,7 @@ layout(push_constant) uniform PC {
 } pc;
 #define BM 8
 #define KSPLIT 4
-shared uint shQ[BM * 64];      /* 8 tokens x 64 packed activation words per 8-weight-word tile */
+shared uvec4 shQ[128];        /* [qword 0..63][hpart 0..1] = 4 tokens per uvec4 */
 shared int red[KSPLIT][BM][64];
 shared uint redOnes[KSPLIT][64];
 
@@ -39,16 +39,21 @@ void main() {
     uint ones = 0u;
 
     for (uint wbase = 0u; wbase < pc.words; wbase += 8u) {
-        for (uint j = 0u; j < 2u; j++) {
-            uint idx = tid + j * 256u;        /* 0..511 */
-            uint m = idx >> 6;                /* token 0..7 */
-            uint qw = idx & 63u;              /* activation word inside tile */
-            uint wprime = wbase + (qw >> 3);  /* weight word inside tile */
-            uint qwi = (wprime << 3) + (qw & 7u);
-            uint val = 0u;
-            if (m0 + m < pc.M && wprime < pc.words && qwi < kw)
-                val = q[(m0 + m) * kw + qwi];
-            shQ[idx] = val;
+        if (tid < 128u) {
+            uint hpart = tid >> 6;
+            uint qo = tid & 63u;              /* activation word inside tile */
+            uint wprime = wbase + (qo >> 3);  /* weight word inside tile */
+            uint qwi = (wprime << 3) + (qo & 7u);
+            bool valid = (wprime < pc.words) && (qwi < kw);
+            uint bt = hpart << 2;
+            uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+            if (valid) {
+                if (m0 + bt + 0u < pc.M) v0 = q[(m0 + bt + 0u) * kw + qwi];
+                if (m0 + bt + 1u < pc.M) v1 = q[(m0 + bt + 1u) * kw + qwi];
+                if (m0 + bt + 2u < pc.M) v2 = q[(m0 + bt + 2u) * kw + qwi];
+                if (m0 + bt + 3u < pc.M) v3 = q[(m0 + bt + 3u) * kw + qwi];
+            }
+            shQ[(qo << 1) + hpart] = uvec4(v0, v1, v2, v3);
         }
         barrier();
         for (uint tt = 0u; tt < 2u; tt++) {
@@ -62,15 +67,17 @@ void main() {
                     uint spread = (nib * 0x00204081u) & 0x01010101u;
                     uint wb = 0x01010101u + spread * 254u;
                     int wbs = int(wb);
-                    uint qo = qb + cc;
-                    a0 += dotPacked4x8EXT(wbs, shQ[0u * 64u + qo]);
-                    a1 += dotPacked4x8EXT(wbs, shQ[1u * 64u + qo]);
-                    a2 += dotPacked4x8EXT(wbs, shQ[2u * 64u + qo]);
-                    a3 += dotPacked4x8EXT(wbs, shQ[3u * 64u + qo]);
-                    a4 += dotPacked4x8EXT(wbs, shQ[4u * 64u + qo]);
-                    a5 += dotPacked4x8EXT(wbs, shQ[5u * 64u + qo]);
-                    a6 += dotPacked4x8EXT(wbs, shQ[6u * 64u + qo]);
-                    a7 += dotPacked4x8EXT(wbs, shQ[7u * 64u + qo]);
+                    uint qo = (qb + cc) << 1;
+                    uvec4 qlo = shQ[qo];
+                    uvec4 qhi = shQ[qo | 1u];
+                    a0 += dotPacked4x8EXT(wbs, qlo.x);
+                    a1 += dotPacked4x8EXT(wbs, qlo.y);
+                    a2 += dotPacked4x8EXT(wbs, qlo.z);
+                    a3 += dotPacked4x8EXT(wbs, qlo.w);
+                    a4 += dotPacked4x8EXT(wbs, qhi.x);
+                    a5 += dotPacked4x8EXT(wbs, qhi.y);
+                    a6 += dotPacked4x8EXT(wbs, qhi.z);
+                    a7 += dotPacked4x8EXT(wbs, qhi.w);
                 }
             }
         }
