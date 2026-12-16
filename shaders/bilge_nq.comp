@@ -25,16 +25,17 @@ void main() {
     uint warp = tid >> 6;
     uint n = gl_WorkGroupID.x * 64u + lane;
     uint m0 = gl_WorkGroupID.y * BM;
-    if (m0 >= pc.M || n >= pc.N) return;
+    if (m0 >= pc.M) return;                 /* workgroup-uniform: all lanes exit */
+    bool in_range = n < pc.N;                 /* lanes past N must still reach barrier() */
     bool out_scale_on = (pc.flags & 1u) != 0u;
     bool residual = (pc.flags & 2u) != 0u;
     uint mact = pc.M - m0;
     if (mact > BM) mact = BM;
     bool full = (mact == 8u);
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
-    uint wrow = pc.b_off + n;
+    uint wrow = pc.b_off + min(n, pc.N - 1u);
     for (uint wi = warp; wi < pc.words; wi += KSPLIT) {
-        uint word = w[wrow + wi * pc.N];
+        uint word = in_range ? w[wrow + wi * pc.N] : 0u;
         uint kb = wi << 5;
         for (uint b = 0u; b < 32u; b++) {
             uint kk = kb + b;
@@ -68,10 +69,10 @@ void main() {
         for (uint ww = 0u; ww < KSPLIT; ww++) {
             for (int bm = 0; bm < BM; bm++) s[bm] += red[ww][bm][lane];
         }
-        float out_scale = out_scale_on ? uintBitsToFloat(w[pc.s_off + n]) : 1.0;
+        float out_scale = (out_scale_on && in_range) ? uintBitsToFloat(w[pc.s_off + n]) : 1.0;
         for (int bm = 0; bm < BM; bm++) {
             uint m = m0 + uint(bm);
-            if (m < pc.M) {
+            if (in_range && m < pc.M) {
                 float v = s[bm] * out_scale;
                 if (residual) v += c[m * pc.N + n];
                 c[m * pc.N + n] = v;
