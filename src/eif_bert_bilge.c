@@ -197,6 +197,64 @@ static void bilge_dot_exp_x4_vnni(const int8_t *w, const uint8_t *x0, const uint
     d[3] = bilge_hsum_i32(_mm256_add_epi32(e0, e1));
 }
 
+/* Two weight rows against four packed activation rows: 6 loads / 8 vpdpbusd. */
+__attribute__((target("avx2,fma,avxvnni")))
+static void bilge_dot_exp_2x4_vnni(const int8_t *wa, const int8_t *wb,
+                                   const uint8_t *x0, const uint8_t *x1,
+                                   const uint8_t *x2, const uint8_t *x3, int nw,
+                                   int32_t *da, int32_t *db)
+{
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+    __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+    __m256i b2 = _mm256_setzero_si256(), b3 = _mm256_setzero_si256();
+    for (int wi = 0; wi < nw; wi++) {
+        size_t off = (size_t)wi * 32;
+        __m256i wva = _mm256_loadu_si256((const __m256i *)(wa + off));
+        __m256i wvb = _mm256_loadu_si256((const __m256i *)(wb + off));
+        __m256i xv;
+        xv = _mm256_loadu_si256((const __m256i *)(x0 + off));
+        a0 = _mm256_dpbusd_epi32(a0, xv, wva);
+        b0 = _mm256_dpbusd_epi32(b0, xv, wvb);
+        xv = _mm256_loadu_si256((const __m256i *)(x1 + off));
+        a1 = _mm256_dpbusd_epi32(a1, xv, wva);
+        b1 = _mm256_dpbusd_epi32(b1, xv, wvb);
+        xv = _mm256_loadu_si256((const __m256i *)(x2 + off));
+        a2 = _mm256_dpbusd_epi32(a2, xv, wva);
+        b2 = _mm256_dpbusd_epi32(b2, xv, wvb);
+        xv = _mm256_loadu_si256((const __m256i *)(x3 + off));
+        a3 = _mm256_dpbusd_epi32(a3, xv, wva);
+        b3 = _mm256_dpbusd_epi32(b3, xv, wvb);
+    }
+    da[0] = bilge_hsum_i32(a0); da[1] = bilge_hsum_i32(a1);
+    da[2] = bilge_hsum_i32(a2); da[3] = bilge_hsum_i32(a3);
+    db[0] = bilge_hsum_i32(b0); db[1] = bilge_hsum_i32(b1);
+    db[2] = bilge_hsum_i32(b2); db[3] = bilge_hsum_i32(b3);
+}
+
+/* Two weight rows against two packed activation rows. */
+__attribute__((target("avx2,fma,avxvnni")))
+static void bilge_dot_exp_2x2_vnni(const int8_t *wa, const int8_t *wb,
+                                   const uint8_t *x0, const uint8_t *x1, int nw,
+                                   int32_t *da, int32_t *db)
+{
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+    __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+    for (int wi = 0; wi < nw; wi++) {
+        size_t off = (size_t)wi * 32;
+        __m256i wva = _mm256_loadu_si256((const __m256i *)(wa + off));
+        __m256i wvb = _mm256_loadu_si256((const __m256i *)(wb + off));
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(x0 + off));
+        a0 = _mm256_dpbusd_epi32(a0, xv, wva);
+        b0 = _mm256_dpbusd_epi32(b0, xv, wvb);
+        xv = _mm256_loadu_si256((const __m256i *)(x1 + off));
+        a1 = _mm256_dpbusd_epi32(a1, xv, wva);
+        b1 = _mm256_dpbusd_epi32(b1, xv, wvb);
+    }
+    da[0] = bilge_hsum_i32(a0); da[1] = bilge_hsum_i32(a1);
+    db[0] = bilge_hsum_i32(b0); db[1] = bilge_hsum_i32(b1);
+}
+
 static int32_t bilge_dot_exp_avx2(const int8_t *w, const uint8_t *xq, int nw)
 {
     __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
@@ -371,7 +429,7 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
 
     #pragma omp parallel
     {
-        int8_t wbuf[8192];
+        int8_t wbuf[2][8192];
 
         #pragma omp for schedule(static)
         for (int t = 0; t < T; t++) {
@@ -395,51 +453,87 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
         }
 
         #pragma omp for schedule(static)
-        for (int r = 0; r < rank; r++) {
+        for (int r = 0; r < rank; r += 2) {
             const uint32_t *vrow = L->V + (size_t)r * L->words_in;
             if (fused) {
-                for (int t = 0; t < T; t++) {
-                    int32_t d = bilge_dot_packed(vrow, L->words_in, q1 + (size_t)t * in);
-                    mid[(size_t)t * rank + r] = (float)d * s1[t];
+                for (int rr = r; rr < rank && rr < r + 2; rr++) {
+                    const uint32_t *row = L->V + (size_t)rr * L->words_in;
+                    for (int t = 0; t < T; t++) {
+                        int32_t d = bilge_dot_packed(row, L->words_in, q1 + (size_t)t * in);
+                        mid[(size_t)t * rank + rr] = (float)d * s1[t];
+                    }
                 }
             } else {
 #if defined(EIF_ARCH_X86_64)
-                if (bilge_has_vnni) {
-                    int ones = bilge_expand_row_avx2(vrow, L->words_in, wbuf);
+                if (bilge_has_vnni && r + 1 < rank) {
+                    const uint32_t *vrow0 = L->V + (size_t)r * L->words_in;
+                    const uint32_t *vrow1 = vrow0 + L->words_in;
+                    int ones0 = bilge_expand_row_avx2(vrow0, L->words_in, wbuf[0]);
+                    int ones1 = bilge_expand_row_avx2(vrow1, L->words_in, wbuf[1]);
+                    int32_t corr0 = 128 * (in - 2 * ones0);
+                    int32_t corr1 = 128 * (in - 2 * ones1);
+                    int t = 0;
+                    while (t + 3 < T) {
+                        int32_t da[4], db[4];
+                        bilge_dot_exp_2x4_vnni(wbuf[0], wbuf[1], q1 + (size_t)t * in,
+                                               q1 + (size_t)(t + 1) * in, q1 + (size_t)(t + 2) * in,
+                                               q1 + (size_t)(t + 3) * in, L->words_in, da, db);
+                        for (int k = 0; k < 4; k++) {
+                            mid[(size_t)(t + k) * rank + r] = (float)(da[k] - corr0) * s1[t + k];
+                            mid[(size_t)(t + k) * rank + r + 1] = (float)(db[k] - corr1) * s1[t + k];
+                        }
+                        t += 4;
+                    }
+                    if (t + 1 < T) {
+                        int32_t da[2], db[2];
+                        bilge_dot_exp_2x2_vnni(wbuf[0], wbuf[1], q1 + (size_t)t * in,
+                                               q1 + (size_t)(t + 1) * in, L->words_in, da, db);
+                        mid[(size_t)t * rank + r] = (float)(da[0] - corr0) * s1[t];
+                        mid[(size_t)t * rank + r + 1] = (float)(db[0] - corr1) * s1[t];
+                        mid[(size_t)(t + 1) * rank + r] = (float)(da[1] - corr0) * s1[t + 1];
+                        mid[(size_t)(t + 1) * rank + r + 1] = (float)(db[1] - corr1) * s1[t + 1];
+                        t += 2;
+                    }
+                    for (; t < T; t++) {
+                        int32_t d0 = bilge_dot_exp(wbuf[0], q1 + (size_t)t * in, L->words_in) - corr0;
+                        int32_t d1 = bilge_dot_exp(wbuf[1], q1 + (size_t)t * in, L->words_in) - corr1;
+                        mid[(size_t)t * rank + r] = (float)d0 * s1[t];
+                        mid[(size_t)t * rank + r + 1] = (float)d1 * s1[t];
+                    }
+                } else if (bilge_has_vnni) {
+                    int ones = bilge_expand_row_avx2(vrow, L->words_in, wbuf[0]);
                     int32_t corr = 128 * (in - 2 * ones);
                     int t = 0;
                     while (t + 3 < T) {
                         int32_t d[4];
-                        bilge_dot_exp_x4_vnni(wbuf, q1 + (size_t)t * in, q1 + (size_t)(t + 1) * in,
+                        bilge_dot_exp_x4_vnni(wbuf[0], q1 + (size_t)t * in, q1 + (size_t)(t + 1) * in,
                                               q1 + (size_t)(t + 2) * in, q1 + (size_t)(t + 3) * in,
                                               L->words_in, d);
-                        mid[(size_t)t * rank + r] = (float)(d[0] - corr) * s1[t];
-                        mid[(size_t)(t + 1) * rank + r] = (float)(d[1] - corr) * s1[t + 1];
-                        mid[(size_t)(t + 2) * rank + r] = (float)(d[2] - corr) * s1[t + 2];
-                        mid[(size_t)(t + 3) * rank + r] = (float)(d[3] - corr) * s1[t + 3];
+                        for (int k = 0; k < 4; k++)
+                            mid[(size_t)(t + k) * rank + r] = (float)(d[k] - corr) * s1[t + k];
                         t += 4;
                     }
                     if (t + 1 < T) {
                         int32_t d0, d1;
-                        bilge_dot_exp_x2_vnni(wbuf, q1 + (size_t)t * in, q1 + (size_t)(t + 1) * in,
+                        bilge_dot_exp_x2_vnni(wbuf[0], q1 + (size_t)t * in, q1 + (size_t)(t + 1) * in,
                                               L->words_in, &d0, &d1);
-                        float dq0 = (float)(d0 - corr), dq1 = (float)(d1 - corr);
-                        mid[(size_t)t * rank + r] = dq0 * s1[t];
-                        mid[(size_t)(t + 1) * rank + r] = dq1 * s1[t + 1];
+                        mid[(size_t)t * rank + r] = (float)(d0 - corr) * s1[t];
+                        mid[(size_t)(t + 1) * rank + r] = (float)(d1 - corr) * s1[t + 1];
                         t += 2;
                     }
-                    if (t < T) {
-                        float dq = (float)(bilge_dot_exp(wbuf, q1 + (size_t)t * in, L->words_in) - corr);
-                        mid[(size_t)t * rank + r] = dq * s1[t];
-                    }
+                    if (t < T)
+                        mid[(size_t)t * rank + r] = (float)(bilge_dot_exp(wbuf[0], q1 + (size_t)t * in, L->words_in) - corr) * s1[t];
                 } else
 #endif
                 {
-                    int ones = bilge_expand_row(vrow, L->words_in, wbuf);
-                    int32_t corr = 128 * (in - 2 * ones);
-                    for (int t = 0; t < T; t++) {
-                        int32_t d = bilge_dot_exp(wbuf, q1 + (size_t)t * in, L->words_in) - corr;
-                        mid[(size_t)t * rank + r] = (float)d * s1[t];
+                    for (int rr = r; rr < rank && rr < r + 2; rr++) {
+                        const uint32_t *row = L->V + (size_t)rr * L->words_in;
+                        int ones = bilge_expand_row(row, L->words_in, wbuf[0]);
+                        int32_t corr = 128 * (in - 2 * ones);
+                        for (int t = 0; t < T; t++) {
+                            int32_t d = bilge_dot_exp(wbuf[0], q1 + (size_t)t * in, L->words_in) - corr;
+                            mid[(size_t)t * rank + rr] = (float)d * s1[t];
+                        }
                     }
                 }
             }
@@ -465,49 +559,91 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
         }
 
         #pragma omp for schedule(static)
-        for (int o = 0; o < out; o++) {
+        for (int o = 0; o < out; o += 2) {
             const uint32_t *urow = L->U + (size_t)o * L->words_rank;
             float sp = L->scale_post[o];
             if (fused) {
-                for (int t = 0; t < T; t++) {
-                    int32_t d = bilge_dot_packed(urow, L->words_rank, q2 + (size_t)t * rank);
-                    Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)d);
+                for (int oo = o; oo < out && oo < o + 2; oo++) {
+                    const uint32_t *row = L->U + (size_t)oo * L->words_rank;
+                    float spo = L->scale_post[oo];
+                    for (int t = 0; t < T; t++) {
+                        int32_t d = bilge_dot_packed(row, L->words_rank, q2 + (size_t)t * rank);
+                        Y[(size_t)t * out + oo] = bilge_mul3(spo, s2[t], (float)d);
+                    }
                 }
             } else {
 #if defined(EIF_ARCH_X86_64)
-                if (bilge_has_vnni) {
-                    int ones = bilge_expand_row_avx2(urow, L->words_rank, wbuf);
+                if (bilge_has_vnni && o + 1 < out) {
+                    const uint32_t *urow0 = L->U + (size_t)o * L->words_rank;
+                    const uint32_t *urow1 = urow0 + L->words_rank;
+                    int ones0 = bilge_expand_row_avx2(urow0, L->words_rank, wbuf[0]);
+                    int ones1 = bilge_expand_row_avx2(urow1, L->words_rank, wbuf[1]);
+                    int32_t corr0 = 128 * (rank - 2 * ones0);
+                    int32_t corr1 = 128 * (rank - 2 * ones1);
+                    float sp1 = L->scale_post[o + 1];
+                    int t = 0;
+                    while (t + 3 < T) {
+                        int32_t da[4], db[4];
+                        bilge_dot_exp_2x4_vnni(wbuf[0], wbuf[1], q2 + (size_t)t * rank,
+                                               q2 + (size_t)(t + 1) * rank, q2 + (size_t)(t + 2) * rank,
+                                               q2 + (size_t)(t + 3) * rank, L->words_rank, da, db);
+                        for (int k = 0; k < 4; k++) {
+                            Y[(size_t)(t + k) * out + o] = bilge_mul3(sp, s2[t + k], (float)(da[k] - corr0));
+                            Y[(size_t)(t + k) * out + o + 1] = bilge_mul3(sp1, s2[t + k], (float)(db[k] - corr1));
+                        }
+                        t += 4;
+                    }
+                    if (t + 1 < T) {
+                        int32_t da[2], db[2];
+                        bilge_dot_exp_2x2_vnni(wbuf[0], wbuf[1], q2 + (size_t)t * rank,
+                                               q2 + (size_t)(t + 1) * rank, L->words_rank, da, db);
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(da[0] - corr0));
+                        Y[(size_t)t * out + o + 1] = bilge_mul3(sp1, s2[t], (float)(db[0] - corr1));
+                        Y[(size_t)(t + 1) * out + o] = bilge_mul3(sp, s2[t + 1], (float)(da[1] - corr0));
+                        Y[(size_t)(t + 1) * out + o + 1] = bilge_mul3(sp1, s2[t + 1], (float)(db[1] - corr1));
+                        t += 2;
+                    }
+                    for (; t < T; t++) {
+                        int32_t d0 = bilge_dot_exp(wbuf[0], q2 + (size_t)t * rank, L->words_rank) - corr0;
+                        int32_t d1 = bilge_dot_exp(wbuf[1], q2 + (size_t)t * rank, L->words_rank) - corr1;
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)d0);
+                        Y[(size_t)t * out + o + 1] = bilge_mul3(sp1, s2[t], (float)d1);
+                    }
+                } else if (bilge_has_vnni) {
+                    int ones = bilge_expand_row_avx2(urow, L->words_rank, wbuf[0]);
                     int32_t corr = 128 * (rank - 2 * ones);
                     int t = 0;
                     while (t + 3 < T) {
                         int32_t d[4];
-                        bilge_dot_exp_x4_vnni(wbuf, q2 + (size_t)t * rank, q2 + (size_t)(t + 1) * rank,
+                        bilge_dot_exp_x4_vnni(wbuf[0], q2 + (size_t)t * rank, q2 + (size_t)(t + 1) * rank,
                                               q2 + (size_t)(t + 2) * rank, q2 + (size_t)(t + 3) * rank,
                                               L->words_rank, d);
-                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(d[0] - corr));
-                        Y[(size_t)(t + 1) * out + o] = bilge_mul3(sp, s2[t + 1], (float)(d[1] - corr));
-                        Y[(size_t)(t + 2) * out + o] = bilge_mul3(sp, s2[t + 2], (float)(d[2] - corr));
-                        Y[(size_t)(t + 3) * out + o] = bilge_mul3(sp, s2[t + 3], (float)(d[3] - corr));
+                        for (int k = 0; k < 4; k++)
+                            Y[(size_t)(t + k) * out + o] = bilge_mul3(sp, s2[t + k], (float)(d[k] - corr));
                         t += 4;
                     }
                     if (t + 1 < T) {
                         int32_t d0, d1;
-                        bilge_dot_exp_x2_vnni(wbuf, q2 + (size_t)t * rank, q2 + (size_t)(t + 1) * rank,
+                        bilge_dot_exp_x2_vnni(wbuf[0], q2 + (size_t)t * rank, q2 + (size_t)(t + 1) * rank,
                                               L->words_rank, &d0, &d1);
                         Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(d0 - corr));
                         Y[(size_t)(t + 1) * out + o] = bilge_mul3(sp, s2[t + 1], (float)(d1 - corr));
                         t += 2;
                     }
                     if (t < T)
-                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(bilge_dot_exp(wbuf, q2 + (size_t)t * rank, L->words_rank) - corr));
+                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)(bilge_dot_exp(wbuf[0], q2 + (size_t)t * rank, L->words_rank) - corr));
                 } else
 #endif
                 {
-                    int ones = bilge_expand_row(urow, L->words_rank, wbuf);
-                    int32_t corr = 128 * (rank - 2 * ones);
-                    for (int t = 0; t < T; t++) {
-                        int32_t d = bilge_dot_exp(wbuf, q2 + (size_t)t * rank, L->words_rank) - corr;
-                        Y[(size_t)t * out + o] = bilge_mul3(sp, s2[t], (float)d);
+                    for (int oo = o; oo < out && oo < o + 2; oo++) {
+                        const uint32_t *row = L->U + (size_t)oo * L->words_rank;
+                        float spo = L->scale_post[oo];
+                        int ones = bilge_expand_row(row, L->words_rank, wbuf[0]);
+                        int32_t corr = 128 * (rank - 2 * ones);
+                        for (int t = 0; t < T; t++) {
+                            int32_t d = bilge_dot_exp(wbuf[0], q2 + (size_t)t * rank, L->words_rank) - corr;
+                            Y[(size_t)t * out + oo] = bilge_mul3(spo, s2[t], (float)d);
+                        }
                     }
                 }
             }
