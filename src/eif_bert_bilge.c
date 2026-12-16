@@ -308,9 +308,11 @@ static inline int32_t bilge_dot_packed(const uint32_t *w, int nw, const uint8_t 
 
 __attribute__((unused)) static int32_t bilge_dot_exp_scalar(const int8_t *w, const uint8_t *xq, int nw)
 {
+    /* Unsigned activations, like the VNNI/AVX2 kernels: the caller subtracts
+     * corr = 128 * sum(w) = 128 * (in - 2 * ones). */
     int32_t acc = 0;
     int n = nw * 32;
-    for (int i = 0; i < n; i++) acc += (int32_t)w[i] * ((int32_t)xq[i] - 128);
+    for (int i = 0; i < n; i++) acc += (int32_t)w[i] * (int32_t)xq[i];
     return acc;
 }
 
