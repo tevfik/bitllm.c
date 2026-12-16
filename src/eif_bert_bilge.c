@@ -208,23 +208,44 @@ static void bilge_dot_exp_2x4_vnni(const int8_t *wa, const int8_t *wb,
     __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
     __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
     __m256i b2 = _mm256_setzero_si256(), b3 = _mm256_setzero_si256();
-    for (int wi = 0; wi < nw; wi++) {
+    int wi = 0;
+    for (; wi + 1 < nw; wi += 2) {
+        size_t o0 = (size_t)wi * 32, o1 = o0 + 32;
+        __m256i wa0 = _mm256_loadu_si256((const __m256i *)(wa + o0));
+        __m256i wb0 = _mm256_loadu_si256((const __m256i *)(wb + o0));
+        __m256i wa1 = _mm256_loadu_si256((const __m256i *)(wa + o1));
+        __m256i wb1 = _mm256_loadu_si256((const __m256i *)(wb + o1));
+        __m256i xv;
+        xv = _mm256_loadu_si256((const __m256i *)(x0 + o0));
+        a0 = _mm256_dpbusd_epi32(a0, xv, wa0); b0 = _mm256_dpbusd_epi32(b0, xv, wb0);
+        xv = _mm256_loadu_si256((const __m256i *)(x1 + o0));
+        a1 = _mm256_dpbusd_epi32(a1, xv, wa0); b1 = _mm256_dpbusd_epi32(b1, xv, wb0);
+        xv = _mm256_loadu_si256((const __m256i *)(x2 + o0));
+        a2 = _mm256_dpbusd_epi32(a2, xv, wa0); b2 = _mm256_dpbusd_epi32(b2, xv, wb0);
+        xv = _mm256_loadu_si256((const __m256i *)(x3 + o0));
+        a3 = _mm256_dpbusd_epi32(a3, xv, wa0); b3 = _mm256_dpbusd_epi32(b3, xv, wb0);
+        xv = _mm256_loadu_si256((const __m256i *)(x0 + o1));
+        a0 = _mm256_dpbusd_epi32(a0, xv, wa1); b0 = _mm256_dpbusd_epi32(b0, xv, wb1);
+        xv = _mm256_loadu_si256((const __m256i *)(x1 + o1));
+        a1 = _mm256_dpbusd_epi32(a1, xv, wa1); b1 = _mm256_dpbusd_epi32(b1, xv, wb1);
+        xv = _mm256_loadu_si256((const __m256i *)(x2 + o1));
+        a2 = _mm256_dpbusd_epi32(a2, xv, wa1); b2 = _mm256_dpbusd_epi32(b2, xv, wb1);
+        xv = _mm256_loadu_si256((const __m256i *)(x3 + o1));
+        a3 = _mm256_dpbusd_epi32(a3, xv, wa1); b3 = _mm256_dpbusd_epi32(b3, xv, wb1);
+    }
+    for (; wi < nw; wi++) {
         size_t off = (size_t)wi * 32;
         __m256i wva = _mm256_loadu_si256((const __m256i *)(wa + off));
         __m256i wvb = _mm256_loadu_si256((const __m256i *)(wb + off));
         __m256i xv;
         xv = _mm256_loadu_si256((const __m256i *)(x0 + off));
-        a0 = _mm256_dpbusd_epi32(a0, xv, wva);
-        b0 = _mm256_dpbusd_epi32(b0, xv, wvb);
+        a0 = _mm256_dpbusd_epi32(a0, xv, wva); b0 = _mm256_dpbusd_epi32(b0, xv, wvb);
         xv = _mm256_loadu_si256((const __m256i *)(x1 + off));
-        a1 = _mm256_dpbusd_epi32(a1, xv, wva);
-        b1 = _mm256_dpbusd_epi32(b1, xv, wvb);
+        a1 = _mm256_dpbusd_epi32(a1, xv, wva); b1 = _mm256_dpbusd_epi32(b1, xv, wvb);
         xv = _mm256_loadu_si256((const __m256i *)(x2 + off));
-        a2 = _mm256_dpbusd_epi32(a2, xv, wva);
-        b2 = _mm256_dpbusd_epi32(b2, xv, wvb);
+        a2 = _mm256_dpbusd_epi32(a2, xv, wva); b2 = _mm256_dpbusd_epi32(b2, xv, wvb);
         xv = _mm256_loadu_si256((const __m256i *)(x3 + off));
-        a3 = _mm256_dpbusd_epi32(a3, xv, wva);
-        b3 = _mm256_dpbusd_epi32(b3, xv, wvb);
+        a3 = _mm256_dpbusd_epi32(a3, xv, wva); b3 = _mm256_dpbusd_epi32(b3, xv, wvb);
     }
     da[0] = bilge_hsum_i32(a0); da[1] = bilge_hsum_i32(a1);
     da[2] = bilge_hsum_i32(a2); da[3] = bilge_hsum_i32(a3);
