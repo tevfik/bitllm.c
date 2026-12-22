@@ -279,6 +279,11 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
         return 0;
     } else if (llm->arch == EIF_LLM_ARCH_QWEN35) {
         size_t state_sz = 128 * 1024 * 1024;
+        if (!llm->owns_buffer && llm->buffer_size < state_sz) {
+            fprintf(stderr, "[EIF LLM Error] External buffer (%zu bytes) smaller than required Qwen3.5 state (%zu bytes)\n",
+                    llm->buffer_size, state_sz);
+            return -3;
+        }
         if (qwen35_load(&llm->backend.qwen35, model_path, llm->buffer, state_sz) != 0) {
             fprintf(stderr, "[EIF LLM Error] Failed to load Qwen3.5: %s\n", model_path);
             if (llm->owns_buffer) free(llm->buffer);
@@ -366,10 +371,25 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
         size_t required_total = mem_size + weight_estimate + (128 * 1024 * 1024);
         if (llm->owns_buffer && llm->buffer_size < required_total) {
             uint8_t *new_buf = (uint8_t *)realloc(llm->buffer, required_total);
-            if (new_buf) {
-                llm->buffer = new_buf;
-                llm->buffer_size = required_total;
+            if (!new_buf) {
+                fprintf(stderr, "[EIF LLM Error] Failed to grow buffer to %zu bytes\n", required_total);
+                free(llm->buffer);
+                llm->buffer = NULL;
+                llm->buffer_size = 0;
+                return -6;
             }
+            llm->buffer = new_buf;
+            llm->buffer_size = required_total;
+        }
+        if (llm->buffer_size < mem_size) {
+            fprintf(stderr, "[EIF LLM Error] Buffer (%zu bytes) smaller than required TinyLLM state (%zu bytes)\n",
+                    llm->buffer_size, mem_size);
+            if (llm->owns_buffer && llm->buffer) {
+                free(llm->buffer);
+                llm->buffer = NULL;
+                llm->buffer_size = 0;
+            }
+            return -6;
         }
 
         if (tinyllm_init(&llm->backend.tinyllm, &cfg, llm->buffer, mem_size) != 0) {
@@ -454,7 +474,7 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
 
 int eif_llm_forward(eif_llm_t *llm, int token, int pos)
 {
-    if (!llm || !llm->is_initialized) return -1;
+    if (!llm || !llm->is_initialized || llm->arch == EIF_LLM_ARCH_BERT) return -1;
 
     float *logits = NULL;
     if (llm->arch == EIF_LLM_ARCH_QWEN35) {
@@ -469,7 +489,7 @@ int eif_llm_forward(eif_llm_t *llm, int token, int pos)
 
 int eif_llm_forward_no_logits(eif_llm_t *llm, int token, int pos)
 {
-    if (!llm || !llm->is_initialized) return -1;
+    if (!llm || !llm->is_initialized || llm->arch == EIF_LLM_ARCH_BERT) return -1;
 
     float *hidden = NULL;
     if (llm->arch == EIF_LLM_ARCH_QWEN35) {
@@ -484,7 +504,7 @@ int eif_llm_forward_no_logits(eif_llm_t *llm, int token, int pos)
 
 float* eif_llm_get_logits(eif_llm_t *llm)
 {
-    if (!llm || !llm->is_initialized) return NULL;
+    if (!llm || !llm->is_initialized || llm->arch == EIF_LLM_ARCH_BERT) return NULL;
     if (llm->arch == EIF_LLM_ARCH_QWEN35) {
         return llm->backend.qwen35.state.logits;
     } else {
@@ -604,7 +624,7 @@ int eif_llm_sample(eif_llm_t *llm, float temperature, float top_p)
 int eif_llm_generate(eif_llm_t *llm, const char *prompt, const eif_llm_gen_config_t *cfg,
                      eif_llm_token_callback_fn cb, void *user_data)
 {
-    if (!llm || !llm->is_initialized || !prompt) return -1;
+    if (!llm || !llm->is_initialized || !prompt || llm->arch == EIF_LLM_ARCH_BERT) return -1;
     if (!llm->tokenizer_loaded) {
         fprintf(stderr, "[EIF LLM Error] Tokenizer is required for generate()\n");
         return -2;
@@ -638,11 +658,14 @@ int eif_llm_generate(eif_llm_t *llm, const char *prompt, const eif_llm_gen_confi
     int32_t prompt_tokens[2048];
     int n_prompt = eif_bpe_tokenizer_encode(&llm->tokenizer, prompt, 0, 0, prompt_tokens, 2048);
     if (n_prompt <= 0) return -3;
-    fprintf(stderr, "[Tokenizer Debug] Prompt tokens (%d): [", n_prompt);
-    for (int i = 0; i < n_prompt; i++) {
-        fprintf(stderr, "%d%s", prompt_tokens[i], (i < n_prompt - 1) ? ", " : "");
+    const char *eif_dbg = getenv("GLEANN_EIF_DEBUG");
+    if (eif_dbg && eif_dbg[0] == '1') {
+        fprintf(stderr, "[Tokenizer Debug] Prompt tokens (%d): [", n_prompt);
+        for (int i = 0; i < n_prompt; i++) {
+            fprintf(stderr, "%d%s", prompt_tokens[i], (i < n_prompt - 1) ? ", " : "");
+        }
+        fprintf(stderr, "]\n");
     }
-    fprintf(stderr, "]\n");
 
     /* Prefill phase */
     int current_token = prompt_tokens[0];
@@ -1051,7 +1074,7 @@ int eif_llm_generate_vision_docling(eif_llm_t *llm, const char *image_path, cons
 
 void eif_llm_reset(eif_llm_t *llm)
 {
-    if (!llm || !llm->is_initialized) return;
+    if (!llm || !llm->is_initialized || llm->arch == EIF_LLM_ARCH_BERT) return;
 
     if (llm->arch == EIF_LLM_ARCH_QWEN35) {
         qwen35_reset(&llm->backend.qwen35);
