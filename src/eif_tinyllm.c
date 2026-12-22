@@ -2944,6 +2944,13 @@ int tinyllm_read_gguf_config(const char *filename, tinyllm_config_t *cfg,
         cfg->qtype = TINYLLM_QTYPE_INT8;
     }
 
+    /* Sizes far beyond any model come from a damaged file and would overflow the buffer arithmetic. */
+    if (cfg->dim > (1 << 17) || cfg->hidden_dim < 0 || cfg->hidden_dim > (1 << 20) || cfg->n_layers > 1024 ||
+        cfg->n_heads > 4096 || cfg->n_kv_heads < 0 || cfg->n_kv_heads > cfg->n_heads || cfg->head_dim < 0 ||
+        cfg->head_dim > (1 << 14) || cfg->vocab_size < 0 || cfg->vocab_size > (1 << 25)) {
+        fprintf(stderr, "[EIF TinyLLM Error] Implausible model configuration in %s\n", filename);
+        return -4;
+    }
     if (n_tensors == 0 || cfg->dim <= 0 || cfg->n_layers <= 0 || cfg->n_heads <= 0) {
         fprintf(stderr, "[EIF TinyLLM Error] Incomplete model architecture or vocab-only GGUF (tensors=%lu, dim=%d, layers=%d, heads=%d)\n",
                 (unsigned long)n_tensors, cfg->dim, cfg->n_layers, cfg->n_heads);
@@ -2972,9 +2979,13 @@ int tinyllm_load_gguf_tokenizer(const char *filename, eif_bpe_tokenizer_t *tok)
         return -3;
     }
 
+    /* Lengths in the file are checked against its size before anything is allocated or read. */
+    struct stat st_tok;
+    uint64_t file_sz = (fstat(fileno(f), &st_tok) == 0 && st_tok.st_size > 0) ? (uint64_t)st_tok.st_size : 0;
     int bos_id = -1, eos_id = -1;
     char **tokens = NULL;
     int vocab_size = 0;
+    bool damaged = false;
 
     for (uint64_t i = 0; i < n_kv; i++) {
         uint64_t klen = 0;
@@ -3000,23 +3011,21 @@ int tinyllm_load_gguf_tokenizer(const char *filename, eif_bpe_tokenizer_t *tok)
             uint32_t atype = 0;
             uint64_t count = 0;
             if (fread(&atype, 4, 1, f) == 1 && fread(&count, 8, 1, f) == 1 && atype == 8) {
+                if (tokens || count == 0 || count > INT32_MAX || count > file_sz / 8) { damaged = true; break; }
                 vocab_size = (int)count;
-                tokens = (char **)malloc((size_t)count * sizeof(char *));
+                tokens = (char **)calloc((size_t)count, sizeof(char *));
                 if (!tokens) break;
                 for (uint64_t t = 0; t < count; t++) {
                     uint64_t slen = 0;
-                    if (fread(&slen, 8, 1, f) != 1) break;
-                    tokens[t] = (char *)malloc(slen + 1);
-                    if (tokens[t]) {
-                        if (fread(tokens[t], 1, slen, f) == slen) {
-                            tokens[t][slen] = '\0';
-                        } else {
-                            tokens[t][0] = '\0';
-                        }
-                    } else {
-                        fseek(f, (long)slen, SEEK_CUR);
+                    if (fread(&slen, 8, 1, f) != 1 || slen > file_sz ||
+                        !(tokens[t] = (char *)malloc((size_t)slen + 1)) ||
+                        fread(tokens[t], 1, (size_t)slen, f) != slen) {
+                        damaged = true;
+                        break;
                     }
+                    tokens[t][slen] = '\0';
                 }
+                if (damaged) break;
             }
             continue;
         }
@@ -3048,6 +3057,11 @@ int tinyllm_load_gguf_tokenizer(const char *filename, eif_bpe_tokenizer_t *tok)
     }
     fclose(f);
 
+    if (damaged && tokens) {
+        for (int i = 0; i < vocab_size; i++) free(tokens[i]);
+        free(tokens);
+        tokens = NULL;
+    }
     if (!tokens || vocab_size <= 0) return -4;
 
     eif_status_t st = eif_bpe_tokenizer_init_from_vocab(tok, tokens, NULL, vocab_size, bos_id, eos_id);
@@ -3092,6 +3106,19 @@ typedef struct {
     uint16_t m;
     uint8_t  qs[16];
 } block_q4_1_t;
+
+typedef struct {
+    uint16_t d;
+    uint8_t  qh[4];
+    uint8_t  qs[16];
+} block_q5_0_t;
+
+typedef struct {
+    uint16_t d;
+    uint16_t m;
+    uint8_t  qh[4];
+    uint8_t  qs[16];
+} block_q5_1_t;
 
 typedef struct {
     uint16_t d;
@@ -3143,6 +3170,25 @@ static void dequantize_row_q4_1(const void *src, float *y, int k) {
             int x1 = (x[i].qs[j] >> 4);
             y[i * 32 + j]      = x0 * d + m;
             y[i * 32 + j + 16] = x1 * d + m;
+        }
+    }
+}
+
+/* Q5_0 / Q5_1: a Q4 block plus a fifth bit per value in qh. Q4_K and Q5_K files fall back to them for rows that
+ * are not a multiple of 256 (Qwen2.5-0.5B: 896). */
+static void dequantize_row_q5(const void *src, float *y, int k, bool offset) {
+    size_t bytes = offset ? sizeof(block_q5_1_t) : sizeof(block_q5_0_t);
+    for (int i = 0; i < k / 32; i++) {
+        const uint8_t *b = (const uint8_t *)src + (size_t)i * bytes;
+        const uint8_t *qh = b + (offset ? 4 : 2), *qs = qh + 4;
+        uint16_t h;
+        memcpy(&h, b, 2);
+        float d = fp16_to_fp32(h), m = -16.0f * d;
+        if (offset) { memcpy(&h, b + 2, 2); m = fp16_to_fp32(h); }
+        for (int j = 0; j < 32; j++) {
+            int q = (j < 16) ? (qs[j] & 0x0F) : (qs[j - 16] >> 4);
+            q |= ((qh[j / 8] >> (j % 8)) & 1) << 4;
+            y[i * 32 + j] = (float)q * d + m;
         }
     }
 }
@@ -3247,19 +3293,19 @@ static void load_embedding_tensor(
             free(row_buf);
         }
     } else if (src_type == GGUF_TYPE_Q4_0 || src_type == GGUF_TYPE_Q4_1 ||
+               src_type == GGUF_TYPE_Q5_0 || src_type == GGUF_TYPE_Q5_1 ||
                src_type == GGUF_TYPE_Q4_K || src_type == GGUF_TYPE_Q6_K) {
         float *row_buf = (float *)malloc((size_t)dim * sizeof(float));
         if (row_buf) {
-            size_t block_bytes = (src_type == GGUF_TYPE_Q4_0) ? sizeof(block_q4_0_t) :
-                                 ((src_type == GGUF_TYPE_Q4_1) ? sizeof(block_q4_1_t) :
-                                 ((src_type == GGUF_TYPE_Q4_K) ? sizeof(block_q4_K_t) : sizeof(block_q6_K_t)));
             int blk_size = (src_type == GGUF_TYPE_Q4_K || src_type == GGUF_TYPE_Q6_K) ? QK_K : 32;
+            size_t block_bytes = (size_t)gguf_type_bytes(src_type, (uint64_t)blk_size);
             size_t row_stride = (size_t)(dim / blk_size) * block_bytes;
             const uint8_t *src_bytes = (const uint8_t *)src_data;
             for (int v = 0; v < vocab_size; v++) {
                 const void *r_src = src_bytes + (size_t)v * row_stride;
                 if (src_type == GGUF_TYPE_Q4_0) dequantize_row_q4_0(r_src, row_buf, dim);
                 else if (src_type == GGUF_TYPE_Q4_1) dequantize_row_q4_1(r_src, row_buf, dim);
+                else if (src_type == GGUF_TYPE_Q5_0 || src_type == GGUF_TYPE_Q5_1) dequantize_row_q5(r_src, row_buf, dim, src_type == GGUF_TYPE_Q5_1);
                 else if (src_type == GGUF_TYPE_Q4_K) dequantize_row_q4_K(r_src, row_buf, dim);
                 else dequantize_row_q6_K(r_src, row_buf, dim);
                 quantize_row_f32_to_int8(dest_w + (size_t)v * dim, &dest_scales[v], row_buf, dim);
@@ -3346,19 +3392,19 @@ static void load_projection_tensor(
                 dest_scales[r] = (blocks > 0) ? (s_sum / blocks) : 1.0f;
             }
         } else if (src_type == GGUF_TYPE_Q4_0 || src_type == GGUF_TYPE_Q4_1 ||
+               src_type == GGUF_TYPE_Q5_0 || src_type == GGUF_TYPE_Q5_1 ||
                    src_type == GGUF_TYPE_Q4_K || src_type == GGUF_TYPE_Q6_K) {
             float *row_buf = (float *)malloc((size_t)cols * sizeof(float));
             if (row_buf) {
-                size_t block_bytes = (src_type == GGUF_TYPE_Q4_0) ? sizeof(block_q4_0_t) :
-                                     ((src_type == GGUF_TYPE_Q4_1) ? sizeof(block_q4_1_t) :
-                                     ((src_type == GGUF_TYPE_Q4_K) ? sizeof(block_q4_K_t) : sizeof(block_q6_K_t)));
                 int blk_size = (src_type == GGUF_TYPE_Q4_K || src_type == GGUF_TYPE_Q6_K) ? QK_K : 32;
+                size_t block_bytes = (size_t)gguf_type_bytes(src_type, (uint64_t)blk_size);
                 size_t row_stride = (size_t)(cols / blk_size) * block_bytes;
                 const uint8_t *src_bytes = (const uint8_t *)src_data;
                 for (int r = 0; r < rows; r++) {
                     const void *r_src = src_bytes + (size_t)r * row_stride;
                     if (src_type == GGUF_TYPE_Q4_0) dequantize_row_q4_0(r_src, row_buf, cols);
                     else if (src_type == GGUF_TYPE_Q4_1) dequantize_row_q4_1(r_src, row_buf, cols);
+                    else if (src_type == GGUF_TYPE_Q5_0 || src_type == GGUF_TYPE_Q5_1) dequantize_row_q5(r_src, row_buf, cols, src_type == GGUF_TYPE_Q5_1);
                     else if (src_type == GGUF_TYPE_Q4_K) dequantize_row_q4_K(r_src, row_buf, cols);
                     else dequantize_row_q6_K(r_src, row_buf, cols);
 
@@ -3424,19 +3470,19 @@ static void load_projection_tensor(
                 free(row_buf);
             }
         } else if (src_type == GGUF_TYPE_Q4_0 || src_type == GGUF_TYPE_Q4_1 ||
+               src_type == GGUF_TYPE_Q5_0 || src_type == GGUF_TYPE_Q5_1 ||
                    src_type == GGUF_TYPE_Q4_K || src_type == GGUF_TYPE_Q6_K) {
             float *row_buf = (float *)malloc((size_t)cols * sizeof(float));
             if (row_buf) {
-                size_t block_bytes = (src_type == GGUF_TYPE_Q4_0) ? sizeof(block_q4_0_t) :
-                                     ((src_type == GGUF_TYPE_Q4_1) ? sizeof(block_q4_1_t) :
-                                     ((src_type == GGUF_TYPE_Q4_K) ? sizeof(block_q4_K_t) : sizeof(block_q6_K_t)));
                 int blk_size = (src_type == GGUF_TYPE_Q4_K || src_type == GGUF_TYPE_Q6_K) ? QK_K : 32;
+                size_t block_bytes = (size_t)gguf_type_bytes(src_type, (uint64_t)blk_size);
                 size_t row_stride = (size_t)(cols / blk_size) * block_bytes;
                 const uint8_t *src_bytes = (const uint8_t *)src_data;
                 for (int r = 0; r < rows; r++) {
                     const void *r_src = src_bytes + (size_t)r * row_stride;
                     if (src_type == GGUF_TYPE_Q4_0) dequantize_row_q4_0(r_src, row_buf, cols);
                     else if (src_type == GGUF_TYPE_Q4_1) dequantize_row_q4_1(r_src, row_buf, cols);
+                    else if (src_type == GGUF_TYPE_Q5_0 || src_type == GGUF_TYPE_Q5_1) dequantize_row_q5(r_src, row_buf, cols, src_type == GGUF_TYPE_Q5_1);
                     else if (src_type == GGUF_TYPE_Q4_K) dequantize_row_q4_K(r_src, row_buf, cols);
                     else dequantize_row_q6_K(r_src, row_buf, cols);
                     quantize_row_f32_to_int8(dst + (size_t)r * cols, &dest_scales[r], row_buf, cols);
@@ -3471,6 +3517,75 @@ static void load_projection_tensor(
     }
 }
 
+/* Bytes load_embedding_tensor / load_projection_tensor / load_rmsnorm read for rows x cols, 0 = type not readable. */
+static uint64_t gguf_bytes_read(uint32_t type, uint64_t rows, uint64_t cols, bool ternary)
+{
+    switch (type) {
+    case GGUF_TYPE_F32: case GGUF_TYPE_F16: return gguf_type_bytes(type, rows * cols);
+    case GGUF_TYPE_Q8_0: return rows * ((cols + 31) / 32) * 34;
+    case GGUF_TYPE_Q4_0: case GGUF_TYPE_Q4_1:
+    case GGUF_TYPE_Q5_0: case GGUF_TYPE_Q5_1: return cols % 32 ? 0 : gguf_type_bytes(type, rows * cols);
+    case GGUF_TYPE_Q4_K: case GGUF_TYPE_Q6_K: return cols % 256 ? 0 : gguf_type_bytes(type, rows * cols);
+    case GGUF_TYPE_TL1: case GGUF_TYPE_TL2: return ternary ? rows * ((cols + 31) / 32) * 10 : 0;
+    default: return 0;
+    }
+}
+
+/* The weight readers take rows and columns from the configuration, not from the file. Check that every tensor
+ * they need is there, has a type they can read and is as large as they assume. */
+static bool tinyllm_gguf_tensors_match(const gguf_tensor_desc_t *t, uint64_t n, uint64_t avail,
+                                       const tinyllm_config_t *cp, int q_dim, int kv_dim)
+{
+    enum { EMB, PROJ, VEC };
+    const int dim = cp->dim, hid = cp->hidden_dim;
+    const struct { const char *name, *alt; int kind, rows, cols; bool optional; } need[] = {
+        {"token_embd.weight", NULL, EMB, cp->vocab_size, dim, false},
+        {"output.weight", "lm_head.weight", EMB, cp->vocab_size, dim, true},
+        {"output_norm.weight", "norm.weight", VEC, 1, dim, true},
+        {"blk.%d.attn_norm.weight", NULL, VEC, 1, dim, true},
+        {"blk.%d.ffn_norm.weight", NULL, VEC, 1, dim, true},
+        {"blk.%d.attn_q.weight", NULL, PROJ, q_dim, dim, false},
+        {"blk.%d.attn_k.weight", NULL, PROJ, kv_dim, dim, false},
+        {"blk.%d.attn_v.weight", NULL, PROJ, kv_dim, dim, false},
+        {"blk.%d.attn_output.weight", "blk.%d.attn_out.weight", PROJ, dim, q_dim, false},
+        {"blk.%d.attn_q.bias", NULL, VEC, 1, q_dim, true},
+        {"blk.%d.attn_k.bias", NULL, VEC, 1, kv_dim, true},
+        {"blk.%d.attn_v.bias", NULL, VEC, 1, kv_dim, true},
+        {"blk.%d.ffn_gate.weight", NULL, PROJ, hid, dim, false},
+        {"blk.%d.ffn_down.weight", NULL, PROJ, dim, hid, false},
+        {"blk.%d.ffn_up.weight", NULL, PROJ, hid, dim, false},
+    };
+    for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+        int layers = strncmp(need[i].name, "blk.", 4) == 0 ? cp->n_layers : 1;
+        for (int l = 0; l < layers; l++) {
+            char name[128];
+            snprintf(name, sizeof(name), need[i].name, l);
+            const gguf_tensor_desc_t *d = gguf_find_desc(t, n, name);
+            if (!d && need[i].alt) {
+                snprintf(name, sizeof(name), need[i].alt, l);
+                d = gguf_find_desc(t, n, name);
+            }
+            if (!d) {
+                if (need[i].optional) continue;
+                fprintf(stderr, "[EIF TinyLLM Error] Tensor %s is missing\n", name);
+                return false;
+            }
+            /* a norm of another type is replaced by ones, not read */
+            if (need[i].kind == VEC && d->type != GGUF_TYPE_F32 && d->type != GGUF_TYPE_F16) continue;
+            bool ternary = need[i].kind == PROJ && cp->qtype == TINYLLM_QTYPE_BITNET_158;
+            uint64_t bytes = gguf_bytes_read(d->type, (uint64_t)need[i].rows, (uint64_t)need[i].cols, ternary);
+            uint64_t elems = gguf_tensor_elems(d);
+            if (bytes == 0 || elems < (uint64_t)need[i].rows * (uint64_t)need[i].cols ||
+                d->offset > avail || bytes > avail - d->offset) {
+                fprintf(stderr, "[EIF TinyLLM Error] Tensor %s has unsupported type %u or is smaller than %d x %d\n",
+                        name, d->type, need[i].rows, need[i].cols);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, size_t buffer_size)
 {
     if (!llm || !filename || !quant_buffer) return -1;
@@ -3497,6 +3612,11 @@ int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, 
     }
 
     const uint8_t *p = addr;
+    const uint8_t *end = addr + file_sz;
+    if (file_sz < 24) {
+        munmap((void *)addr, file_sz);
+        return -2;
+    }
     uint32_t magic = gguf_read_u32(&p);
     uint32_t ver = gguf_read_u32(&p);
     uint64_t n_tensors = gguf_read_u64(&p);
@@ -3509,50 +3629,25 @@ int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, 
     }
 
     uint32_t alignment = 32;
+    gguf_tensor_desc_t *tdescs = NULL;
     char model_arch[64] = "transformer";
     for (uint64_t i = 0; i < n_kv; i++) {
         char key[128];
-        gguf_read_str(&p, key, sizeof(key));
+        if (gguf_read_str_bounded(&p, end, key, sizeof(key)) != 0 || !gguf_has_bytes(p, end, 4)) goto damaged;
         uint32_t vtype = gguf_read_u32(&p);
-        if (strcmp(key, "general.alignment") == 0) {
-            alignment = gguf_read_u32(&p);
+        const uint8_t *value = p;
+        if (gguf_skip_value(&p, end, vtype) != 0) goto damaged; /* the value lies inside the file from here on */
+
+        if (strcmp(key, "general.alignment") == 0 && (vtype == 4 || vtype == 5)) {
+            alignment = gguf_read_u32(&value);
+            if (alignment < 4 || (alignment & (alignment - 1)) != 0) goto damaged;
         } else if (strcmp(key, "general.architecture") == 0 && vtype == 8) {
-            uint64_t sl = gguf_read_u64(&p);
-            size_t to_copy = (sl < sizeof(model_arch) - 1) ? (size_t)sl : sizeof(model_arch) - 1;
-            memcpy(model_arch, p, to_copy);
-            model_arch[to_copy] = '\0';
-            p += sl;
+            gguf_read_str(&value, model_arch, sizeof(model_arch));
         } else if (strstr(key, "rope.freq_base") != NULL || strstr(key, "rope_freq_base") != NULL) {
-            if (vtype == 6) { llm->config.rope_theta = *(const float *)p; p += 4; }
-            else if (vtype == 12) { llm->config.rope_theta = (float)*(const double *)p; p += 8; }
-            else if (vtype == 4 || vtype == 5) { llm->config.rope_theta = (float)*(const uint32_t *)p; p += 4; }
-            else if (vtype == 10 || vtype == 11) { llm->config.rope_theta = (float)*(const uint64_t *)p; p += 8; }
-            else { p += 4; }
-        } else {
-            switch (vtype) {
-                case 0: case 1: case 7: p += 1; break;
-                case 2: case 3: p += 2; break;
-                case 4: case 5: case 6: p += 4; break;
-                case 8: { uint64_t l = gguf_read_u64(&p); p += l; break; }
-                case 10: case 11: case 12: p += 8; break;
-                case 9: {
-                    uint32_t atype = gguf_read_u32(&p);
-                    uint64_t acount = gguf_read_u64(&p);
-                    if (atype == 8) {
-                        for (uint64_t k = 0; k < acount; k++) {
-                            uint64_t sl = gguf_read_u64(&p);
-                            p += sl;
-                        }
-                    } else if (atype == 0 || atype == 1 || atype == 7) p += acount;
-                    else if (atype == 2 || atype == 3) p += acount * 2;
-                    else if (atype == 4 || atype == 5 || atype == 6) p += acount * 4;
-                    else if (atype >= 10 && atype <= 12) p += acount * 8;
-                    break;
-                }
-                default:
-                    munmap((void *)addr, file_sz);
-                    return -3;
-            }
+            if (vtype == 6) { float v; memcpy(&v, value, 4); llm->config.rope_theta = v; }
+            else if (vtype == 12) { double v; memcpy(&v, value, 8); llm->config.rope_theta = (float)v; }
+            else if (vtype == 4 || vtype == 5) llm->config.rope_theta = (float)gguf_read_u32(&value);
+            else if (vtype == 10 || vtype == 11) llm->config.rope_theta = (float)gguf_read_u64(&value);
         }
     }
 
@@ -3574,26 +3669,19 @@ int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, 
         return -4;
     }
 
-    gguf_tensor_desc_t *tdescs = (gguf_tensor_desc_t *)malloc((size_t)n_tensors * sizeof(gguf_tensor_desc_t));
+    if (n_tensors > (uint64_t)(end - p) / 24 || n_tensors > INT32_MAX) goto damaged;
+    tdescs = (gguf_tensor_desc_t *)calloc((size_t)n_tensors, sizeof(gguf_tensor_desc_t));
     if (!tdescs) {
         munmap((void *)addr, file_sz);
         return -4;
     }
-
     for (uint64_t t = 0; t < n_tensors; t++) {
-        gguf_read_str(&p, tdescs[t].name, sizeof(tdescs[t].name));
-        uint32_t ndims = gguf_read_u32(&p);
-        for (uint32_t d = 0; d < ndims; d++) {
-            if (d < 4) tdescs[t].ne[d] = gguf_read_u64(&p);
-            else gguf_read_u64(&p);
-        }
-        tdescs[t].n_dims = ndims;
-        tdescs[t].type = gguf_read_u32(&p);
-        tdescs[t].offset = gguf_read_u64(&p);
+        if (gguf_read_tensor_desc(&p, end, &tdescs[t]) != 0) goto damaged;
     }
 
     size_t header_len = (size_t)(p - addr);
     size_t data_start_offset = (header_len + alignment - 1) & ~(size_t)(alignment - 1);
+    if (data_start_offset > file_sz || !gguf_tensors_in_file(tdescs, n_tensors, file_sz - data_start_offset)) goto damaged;
     const uint8_t *data_start = addr + data_start_offset;
 
     uint32_t probe_type = 0;
@@ -3678,6 +3766,12 @@ int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, 
         free(tdescs);
         munmap((void *)addr, file_sz);
         return -5;
+    }
+
+    if (!tinyllm_gguf_tensors_match(tdescs, n_tensors, file_sz - data_start_offset, cp, q_dim, kv_dim)) {
+        free(tdescs);
+        munmap((void *)addr, file_sz);
+        return -6;
     }
 
     uint8_t *weights_ptr = (uint8_t *)quant_buffer;
@@ -3816,5 +3910,11 @@ int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, 
            cp->n_layers, cp->dim, cp->vocab_size);
 
     return 0;
+
+damaged:
+    fprintf(stderr, "[EIF TinyLLM Error] %s is damaged or incomplete, download it again\n", filename);
+    free(tdescs);
+    munmap((void *)addr, file_sz);
+    return -3;
 }
 

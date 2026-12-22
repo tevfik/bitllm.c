@@ -15,7 +15,7 @@ static void u64(uint64_t v) { fwrite(&v, 8, 1, g); }
 static void str(const char *s) { u64(strlen(s)); fwrite(s, 1, strlen(s), g); }
 static void kv_u32(const char *k, uint32_t v) { str(k); u32(4); u32(v); }
 
-typedef struct { const char *name; int rows, cols; float *d; } tens_t;
+typedef struct { const char *name; int rows, cols; float *d; uint32_t type; uint8_t *enc; } tens_t;
 static tens_t T[16];
 static int nT;
 
@@ -26,7 +26,7 @@ static float *mk(const char *name, int rows, int cols, float scale, unsigned see
         seed = seed * 1664525u + 1013904223u;
         d[i] = scale * ((float)(seed >> 8) / 8388608.0f - 1.0f);
     }
-    T[nT++] = (tens_t){name, rows, cols, d};
+    T[nT++] = (tens_t){name, rows, cols, d, 0, NULL};
     return d;
 }
 
@@ -41,8 +41,45 @@ static void rms(float *y, const float *x, const float *w, int n)
     for (int i = 0; i < n; i++) y[i] = x[i] * k * w[i];
 }
 
-int main(void)
+static size_t tens_bytes(int i)
 {
+    size_t n = (size_t)T[i].rows * T[i].cols;
+    return T[i].type == 6 ? n / 32 * 22 : T[i].type == 7 ? n / 32 * 24 : n * 4;
+}
+
+static uint16_t half(float f) /* normal range only */
+{
+    uint32_t u; memcpy(&u, &f, 4);
+    return (uint16_t)(((u >> 16) & 0x8000) | ((((u >> 23) & 0xFF) - 112) << 10) | ((u >> 13) & 0x3FF));
+}
+
+/* Stores a tensor as Q5_0 (6) or Q5_1 (7) and replaces its floats by the decoded values, so the reference is exact. */
+static void to_q5(float *d, uint32_t type)
+{
+    tens_t *t = NULL;
+    for (int i = 0; i < nT; i++) if (T[i].d == d) t = &T[i];
+    size_t blocks = (size_t)t->rows * t->cols / 32, bytes = type == 7 ? 24 : 22;
+    t->type = type;
+    t->enc = calloc(blocks, bytes);
+    for (size_t b = 0; b < blocks; b++, d += 32) {
+        uint8_t *o = t->enc + b * bytes, *qh = o + bytes - 20, *qs = qh + 4;
+        const float step = type == 7 ? 0.0625f : 0.125f, min = type == 7 ? -1.0f : -16 * step;
+        uint16_t h = half(step), m = half(min);
+        memcpy(o, &h, 2);
+        if (type == 7) memcpy(o + 2, &m, 2);
+        for (int j = 0; j < 32; j++) {
+            int q = (int)lrintf((d[j] - min) / step);
+            q = q < 0 ? 0 : q > 31 ? 31 : q;
+            d[j] = (float)q * step + min;
+            qs[j % 16] |= (uint8_t)((q & 15) << (j < 16 ? 0 : 4));
+            qh[j / 8] |= (uint8_t)((q >> 4) << (j % 8));
+        }
+    }
+}
+
+static int run(int q5)
+{
+    nT = 0;
     const char *path = "test_gguf_gqa_layout.gguf";
     float *emb = mk("token_embd.weight", VOC, DIM, 0.5f, 1);
     float *an = mk("blk.0.attn_norm.weight", 1, DIM, 1.0f, 2);
@@ -57,6 +94,8 @@ int main(void)
     float *on = mk("output_norm.weight", 1, DIM, 1.0f, 11);
     float *out = mk("output.weight", VOC, DIM, 0.5f, 12);
     for (int i = 0; i < DIM; i++) { an[i] = 1 + 0.2f * an[i]; fn[i] = 1 + 0.2f * fn[i]; on[i] = 1 + 0.2f * on[i]; }
+
+    if (q5) { to_q5(wv, 6); to_q5(wg, 7); to_q5(emb, 6); }
 
     g = fopen(path, "wb");
     if (!g) return 1;
@@ -74,14 +113,14 @@ int main(void)
         str(T[i].name);
         int two = T[i].rows > 1;
         u32(two ? 2 : 1); u64(T[i].cols); if (two) u64(T[i].rows);
-        u32(0); u64(off);
-        off += ((uint64_t)T[i].rows * T[i].cols * 4 + 31) & ~31ull;
+        u32(T[i].type); u64(off);
+        off += (tens_bytes(i) + 31) & ~31ull;
     }
     long pos = ftell(g);
     for (long p = pos; p % 32; p++) fputc(0, g);
     for (int i = 0; i < nT; i++) {
-        size_t n = (size_t)T[i].rows * T[i].cols * 4, pad = ((n + 31) & ~31ull) - n;
-        fwrite(T[i].d, 1, n, g);
+        size_t n = tens_bytes(i), pad = ((n + 31) & ~31ull) - n;
+        fwrite(T[i].enc ? (const void *)T[i].enc : T[i].d, 1, n, g);
         for (size_t p = 0; p < pad; p++) fputc(0, g);
     }
     fclose(g);
@@ -118,10 +157,12 @@ int main(void)
     double num = 0, den = 0;
     for (int i = 0; i < VOC; i++) { num += (got[i] - lg[i]) * (got[i] - lg[i]); den += lg[i] * lg[i]; }
     double rel = sqrt(num / den);
-    printf("GQA GGUF logits relative error vs float reference: %.4f\n", rel);
-    for (int i = 0; i < nT; i++) free(T[i].d);
+    printf("GQA GGUF logits relative error vs float reference (%s): %.4f\n", q5 ? "Q5" : "F32", rel);
+    for (int i = 0; i < nT; i++) { free(T[i].d); free(T[i].enc); }
     free(buf);
     if (rel > 0.05) { printf("FAIL\n"); return 1; }
     printf("PASS\n");
     return 0;
 }
+
+int main(void) { return run(0) || run(1); }
