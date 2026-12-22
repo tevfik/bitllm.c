@@ -582,7 +582,7 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
         /* Check for special control tokens enclosed in <...> (e.g. <|im_start|>, <|im_end|>, <think>, </think>) */
         if (*c == '<') {
             const char *end_bracket = strchr(c, '>');
-            if (end_bracket && (end_bracket - c) < 64) {
+            if (end_bracket && (end_bracket - c) < 63) {
                 char tag[64];
                 size_t tag_len = (size_t)(end_bracket - c + 1);
                 memcpy(tag, c, tag_len);
@@ -604,7 +604,7 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
             for (size_t k = 1; k < plen; k++) {
                 if (c[k] != '<') continue;
                 const char *eb = strchr(c + k, '>');
-                if (eb && (eb - (c + k)) < 64) {
+                if (eb && (eb - (c + k)) < 63) {
                     char tag[64];
                     size_t tl = (size_t)(eb - (c + k) + 1);
                     memcpy(tag, c + k, tl);
