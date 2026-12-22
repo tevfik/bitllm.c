@@ -145,76 +145,7 @@ static int bert_setup_vocab_and_scratch(eif_bert_t *bert)
     return 0;
 }
 
-static inline int gguf_has_bytes(const uint8_t *p, const uint8_t *end, uint64_t n)
-{
-    return p <= end && n <= (uint64_t)(end - p);
-}
-
-/* Generic GGUF metadata value skipper: advances *pp past a value of the given
- * type (including arrays of any element type). Returns 0 on success, -1 if
- * the type is unknown or the value runs past end (caller treats both as a
- * corrupt file). */
-static int gguf_skip_value(const uint8_t **pp, const uint8_t *end, uint32_t vtype)
-{
-    /* Element size by GGUF value type; 0 = string, array or unknown */
-    static const uint8_t elem[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-    const uint8_t *p = *pp;
-    uint64_t count = 1;
-    if (vtype == 9) {
-        if (!gguf_has_bytes(p, end, 12)) return -1;
-        vtype = gguf_read_u32(&p);
-        count = gguf_read_u64(&p);
-    }
-    if (vtype == 8) {
-        for (uint64_t k = 0; k < count; k++) {
-            if (!gguf_has_bytes(p, end, 8)) return -1;
-            uint64_t len = gguf_read_u64(&p);
-            if (!gguf_has_bytes(p, end, len)) return -1;
-            p += len;
-        }
-    } else {
-        if (vtype > 12 || elem[vtype] == 0) return -1;
-        if (count > (uint64_t)(end - p) / elem[vtype]) return -1;
-        p += count * elem[vtype];
-    }
-    *pp = p;
-    return 0;
-}
-
-/* Checks that every tensor lies inside the file. A partly downloaded model has
- * a complete header, so without this it loads and faults on first use. */
-static int gguf_tensors_in_file(const gguf_tensor_desc_t *t, uint64_t n, uint64_t avail)
-{
-    for (uint64_t i = 0; i < n; i++) {
-        uint64_t elems = 1, bytes = 1;
-        for (uint32_t d = 0; d < t[i].n_dims; d++) {
-            if (t[i].ne[d] != 0 && elems > UINT64_MAX / 64 / t[i].ne[d]) return 0;
-            elems *= t[i].ne[d];
-        }
-        if (t[i].type == 0) bytes = elems * 4;             /* F32 */
-        else if (t[i].type == 1) bytes = elems * 2;        /* F16 */
-        else if (t[i].type == 8) bytes = elems / 32 * 34;  /* Q8_0 */
-        /* other types: only the start is checked */
-        if (t[i].offset > avail || bytes > avail - t[i].offset) return 0;
-    }
-    return 1;
-}
-
 /* 1. Native GGUF BERT Loader */
-static inline int gguf_read_str_bounded(const uint8_t **pp, const uint8_t *end, char *dst, size_t dst_sz)
-{
-    if (!gguf_has_bytes(*pp, end, 8)) return -1;
-    uint64_t slen = gguf_read_u64(pp);
-    if (!gguf_has_bytes(*pp, end, slen)) return -1;
-    if (dst && dst_sz > 0) {
-        size_t copy = slen < (uint64_t)(dst_sz - 1) ? (size_t)slen : (dst_sz - 1);
-        memcpy(dst, *pp, copy);
-        dst[copy] = '\0';
-    }
-    *pp += slen;
-    return 0;
-}
-
 static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file_sz)
 {
     const uint8_t *p = addr;
@@ -416,6 +347,7 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     bert->vocab.lowercase = tok_model_known ? (tok_model_bert != 0) : true;
     { const char *kc = getenv("EIF_SPM_KEEP_CASE"); if (kc && kc[0] == '1') bert->vocab.lowercase = false; }
     if (alignment == 0) alignment = 32;
+    if (alignment < 4 || (alignment & (alignment - 1)) != 0) return -6;
     if (n_heads <= 0) return -6;
     bert->config.norm_eps = rms_eps > 0.0f ? rms_eps : 1e-12f;
     bert->config.head_dim = dim / n_heads;
@@ -467,23 +399,10 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     if (!tdescs) return -7;
 
     for (uint64_t t = 0; t < n_tensors; t++) {
-        if (gguf_read_str_bounded(&p, end, tdescs[t].name, sizeof(tdescs[t].name)) != 0 ||
-            !gguf_has_bytes(p, end, 4)) {
+        if (gguf_read_tensor_desc(&p, end, &tdescs[t]) != 0) {
             free(tdescs);
             return -6;
         }
-        uint32_t ndims = gguf_read_u32(&p);
-        if (ndims > 16 || !gguf_has_bytes(p, end, (uint64_t)ndims * 8 + 12)) {
-            free(tdescs);
-            return -6;
-        }
-        tdescs[t].n_dims = ndims > 4 ? 4 : ndims;
-        for (uint32_t d = 0; d < ndims; d++) {
-            uint64_t dv = gguf_read_u64(&p);
-            if (d < 4) tdescs[t].ne[d] = dv;
-        }
-        tdescs[t].type = gguf_read_u32(&p);
-        tdescs[t].offset = gguf_read_u64(&p);
     }
 
     size_t header_len = (size_t)(p - addr);
@@ -758,6 +677,50 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
                             "(unsupported fused layout)\n", arch_name, l);
             free(tdescs);
             return -9;
+        }
+    }
+
+    /* The post-norm encoders use these norms in every layer without a NULL check. */
+    if (!bert->weights.token_emb) {
+        fprintf(stderr, "eif_bert: token_embd.weight is missing\n");
+        free(tdescs);
+        return -9;
+    }
+    if (bert->config.norm_style == 0 && !bert->config.arch_modern) {
+        int bad = bert->weights.emb_norm_w ? -1 : 0;
+        for (int l = 0; l < n_layers && bad < 0; l++)
+            if (!bert->weights.att_norm_w[l] || !bert->weights.ffn_norm_w[l] ||
+                (bert->weights.att_norm2_w && !bert->weights.att_norm2_w[l]) ||
+                (bert->weights.ffn_gate_w && !bert->weights.ffn_gate_w[l])) bad = l;
+        if (bad >= 0) {
+            fprintf(stderr, "eif_bert: architecture '%s' is not supported: token_embd_norm or the norm or gate "
+                            "tensors of layer %d are missing\n", arch_name, bad);
+            free(tdescs);
+            return -9;
+        }
+        /* A tensor smaller than the configuration says would be read past its end. */
+        static const struct { const char *fmt; char cols, rows; } used[] = {
+            {"blk.%d.attn_q.weight", 'd', 'd'}, {"blk.%d.attn_k.weight", 'd', 'd'}, {"blk.%d.attn_v.weight", 'd', 'd'},
+            {"blk.%d.attn_qkv.weight", 'd', '3'}, {"blk.%d.attn_output.weight", 'd', 'd'},
+            {"blk.%d.ffn_up.weight", 'd', 'i'}, {"blk.%d.ffn_gate.weight", 'd', 'i'}, {"blk.%d.ffn_down.weight", 'i', 'd'},
+            {"blk.%d.attn_output_norm.weight", 'd', '1'}, {"blk.%d.layer_output_norm.weight", 'd', '1'},
+            {"blk.%d.attn_norm_2.weight", 'd', '1'}, {"token_embd_norm.weight", 'd', '1'} };
+        for (int l = 0; l < n_layers; l++) {
+            for (size_t u = 0; u < sizeof(used) / sizeof(used[0]); u++) {
+                snprintf(tname, sizeof(tname), used[u].fmt, l);
+                const gguf_tensor_desc_t *td = gguf_find_desc(tdescs, n_tensors, tname);
+                if (!td) continue;
+                uint64_t want = (uint64_t)(used[u].cols == 'i' ? inter_dim : dim);
+                if (used[u].rows == 'd') want *= (uint64_t)dim;
+                else if (used[u].rows == '3') want *= (uint64_t)dim * 3;
+                else if (used[u].rows == 'i') want *= (uint64_t)inter_dim;
+                uint32_t rt = (used[u].rows != '1' && bert->config.qtype == 2) ? GGUF_TYPE_Q8_0 : GGUF_TYPE_F32;
+                if (gguf_type_bytes(td->type, gguf_tensor_elems(td)) < gguf_type_bytes(rt, want)) {
+                    fprintf(stderr, "eif_bert: tensor %s (type %u) is smaller than the model configuration needs\n", tname, td->type);
+                    free(tdescs);
+                    return -9;
+                }
+            }
         }
     }
 

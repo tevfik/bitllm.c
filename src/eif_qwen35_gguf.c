@@ -32,7 +32,7 @@
 typedef struct { const uint8_t *p, *end; int bad; } rd_t;
 
 static uint64_t rd_u(rd_t *r, int n) {
-    if (r->bad || r->p + n > r->end) { r->bad = 1; return 0; }
+    if (r->bad || n > r->end - r->p) { r->bad = 1; return 0; }
     uint64_t v = 0;
     memcpy(&v, r->p, (size_t)n);
     r->p += n;
@@ -50,18 +50,7 @@ static size_t scalar_size(uint32_t t) {
 }
 
 static void skip_value(rd_t *r, uint32_t t) {
-    if (t == 8) { uint64_t n = rd_u(r, 8); if (!r->bad) { if (r->p + n > r->end) r->bad = 1; else r->p += n; } return; }
-    if (t == 9) {
-        uint32_t et = (uint32_t)rd_u(r, 4);
-        uint64_t n = rd_u(r, 8);
-        size_t ss = scalar_size(et);
-        if (ss) { if (r->p + n * ss > r->end) r->bad = 1; else r->p += n * ss; return; }
-        for (uint64_t i = 0; i < n && !r->bad; i++) skip_value(r, et);
-        return;
-    }
-    size_t ss = scalar_size(t);
-    if (!ss) { r->bad = 1; return; }
-    if (r->p + ss > r->end) r->bad = 1; else r->p += ss;
+    if (r->bad || gguf_skip_value(&r->p, r->end, t) != 0) r->bad = 1;
 }
 
 static double read_number(rd_t *r, uint32_t t) {
@@ -198,13 +187,14 @@ static const gguf_tensor_desc_t *need(const tmap_t *m, const char *name, int row
     if (!t) { fprintf(stderr, "qwen35 gguf: missing tensor %s\n", name); *err = 1; return NULL; }
     int blk = type_geom(t->type, &bytes);
     uint64_t r = t->n_dims >= 2 ? t->ne[1] : 1;
-    if (!blk || (int)t->ne[0] != cols || (int)r != rows || cols % blk) {
+    if (!blk || cols <= 0 || rows <= 0 || t->ne[0] != (uint64_t)cols || r != (uint64_t)rows || cols % blk) {
         fprintf(stderr, "qwen35 gguf: tensor %s has unsupported type %u or shape [%llu,%llu] (want [%d,%d])\n", name, t->type,
                 (unsigned long long)t->ne[0], (unsigned long long)r, cols, rows);
         *err = 1; return NULL;
     }
     size_t need_b = (size_t)rows * (size_t)(cols / blk) * bytes;
-    if ((size_t)(m->data - m->file) + t->offset + need_b > m->file_size) {
+    size_t start = (size_t)(m->data - m->file);
+    if (start > m->file_size || t->offset > m->file_size - start || need_b > m->file_size - start - t->offset) {
         fprintf(stderr, "qwen35 gguf: tensor %s is outside the file\n", name); *err = 1; return NULL;
     }
     return t;
@@ -272,12 +262,12 @@ int qwen35_gguf_build_image(const uint8_t *file, size_t file_size, void **out_im
     for (uint64_t i = 0; i < n_kv && !r.bad; i++) {
         char key[160];
         uint64_t kl = rd_u(&r, 8);
-        if (r.bad || kl >= sizeof key || r.p + kl > r.end) return -3;
+        if (r.bad || kl >= sizeof key || !gguf_has_bytes(r.p, r.end, kl)) return -3;
         memcpy(key, r.p, kl); key[kl] = 0; r.p += kl;
         uint32_t vt = (uint32_t)rd_u(&r, 4);
         if (strcmp(key, "general.architecture") == 0 && vt == 8) {
             uint64_t sl = rd_u(&r, 8);
-            if (r.bad || r.p + sl > r.end) return -3;
+            if (r.bad || !gguf_has_bytes(r.p, r.end, sl)) return -3;
             size_t n = sl < sizeof arch - 1 ? (size_t)sl : sizeof arch - 1; memcpy(arch, r.p, n); arch[n] = 0; r.p += sl;
         } else if (strcmp(key, "general.alignment") == 0 && scalar_size(vt)) {
             alignment = (uint64_t)read_number(&r, vt);
@@ -309,15 +299,16 @@ int qwen35_gguf_build_image(const uint8_t *file, size_t file_size, void **out_im
     if (!td) return -4;
     for (uint64_t i = 0; i < n_tensors && !r.bad; i++) {
         uint64_t nl = rd_u(&r, 8);
-        if (r.bad || nl >= sizeof td[i].name || r.p + nl > r.end) { free(td); return -3; }
+        if (r.bad || nl >= sizeof td[i].name || !gguf_has_bytes(r.p, r.end, nl)) { free(td); return -3; }
         memcpy(td[i].name, r.p, nl); td[i].name[nl] = 0; r.p += nl;
         td[i].n_dims = (uint32_t)rd_u(&r, 4);
+        if (td[i].n_dims > 4) { free(td); return -3; }
         for (uint32_t d = 0; d < td[i].n_dims; d++) { uint64_t v = rd_u(&r, 8); if (d < 4) td[i].ne[d] = v; }
         td[i].type = (uint32_t)rd_u(&r, 4);
         td[i].offset = rd_u(&r, 8);
     }
     if (r.bad) { free(td); return -3; }
-    if (alignment == 0) alignment = 32;
+    if (alignment == 0 || alignment > file_size) alignment = 32;
     size_t hdr_len = (size_t)(r.p - file);
     tmap_t tm = {td, (int)n_tensors, file + ((hdr_len + alignment - 1) / alignment) * alignment, file_size, file};
 
