@@ -2,21 +2,20 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "lane/**"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-amd64, os: ubuntu-24.04,     experimental: false }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, experimental: false }
-          - { name: macos-arm64, os: macos-15,         experimental: true }
+        # macOS only on request (workflow_dispatch): hosted arm64 runners are
+        # often not available for hours.
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"name":"linux-amd64","os":"ubuntu-24.04"},{"name":"linux-arm64","os":"ubuntu-24.04-arm"},{"name":"macos-arm64","os":"macos-15"}]' || '[{"name":"linux-amd64","os":"ubuntu-24.04"},{"name":"linux-arm64","os":"ubuntu-24.04-arm"}]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Configure (CPU only, no GPU on CI runners)
