@@ -145,40 +145,81 @@ static int bert_setup_vocab_and_scratch(eif_bert_t *bert)
     return 0;
 }
 
+static inline int gguf_has_bytes(const uint8_t *p, const uint8_t *end, uint64_t n)
+{
+    return p <= end && n <= (uint64_t)(end - p);
+}
+
 /* Generic GGUF metadata value skipper: advances *pp past a value of the given
  * type (including arrays of any element type). Returns 0 on success, -1 if
- * the type is unknown (caller treats it as a corrupt file). */
-static int gguf_skip_value(const uint8_t **pp, uint32_t vtype)
+ * the type is unknown or the value runs past end (caller treats both as a
+ * corrupt file). */
+static int gguf_skip_value(const uint8_t **pp, const uint8_t *end, uint32_t vtype)
 {
+    /* Element size by GGUF value type; 0 = string, array or unknown */
+    static const uint8_t elem[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
     const uint8_t *p = *pp;
-    switch (vtype) {
-        case 0: case 1: case 7: p += 1; break;
-        case 2: case 3: p += 2; break;
-        case 4: case 5: case 6: p += 4; break;
-        case 8: { uint64_t l = gguf_read_u64(&p); p += l; break; }
-        case 10: case 11: case 12: p += 8; break;
-        case 9: {
-            uint32_t atype = gguf_read_u32(&p);
-            uint64_t acount = gguf_read_u64(&p);
-            if (atype == 8) {
-                for (uint64_t k = 0; k < acount; k++) { uint64_t sl = gguf_read_u64(&p); p += sl; }
-            } else if (atype == 0 || atype == 1 || atype == 7) p += acount;
-            else if (atype == 2 || atype == 3) p += acount * 2;
-            else if (atype == 4 || atype == 5 || atype == 6) p += acount * 4;
-            else if (atype == 10 || atype == 11 || atype == 12) p += acount * 8;
-            else return -1;
-            break;
+    uint64_t count = 1;
+    if (vtype == 9) {
+        if (!gguf_has_bytes(p, end, 12)) return -1;
+        vtype = gguf_read_u32(&p);
+        count = gguf_read_u64(&p);
+    }
+    if (vtype == 8) {
+        for (uint64_t k = 0; k < count; k++) {
+            if (!gguf_has_bytes(p, end, 8)) return -1;
+            uint64_t len = gguf_read_u64(&p);
+            if (!gguf_has_bytes(p, end, len)) return -1;
+            p += len;
         }
-        default: return -1;
+    } else {
+        if (vtype > 12 || elem[vtype] == 0) return -1;
+        if (count > (uint64_t)(end - p) / elem[vtype]) return -1;
+        p += count * elem[vtype];
     }
     *pp = p;
     return 0;
 }
 
+/* Checks that every tensor lies inside the file. A partly downloaded model has
+ * a complete header, so without this it loads and faults on first use. */
+static int gguf_tensors_in_file(const gguf_tensor_desc_t *t, uint64_t n, uint64_t avail)
+{
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t elems = 1, bytes = 1;
+        for (uint32_t d = 0; d < t[i].n_dims; d++) {
+            if (t[i].ne[d] != 0 && elems > UINT64_MAX / 64 / t[i].ne[d]) return 0;
+            elems *= t[i].ne[d];
+        }
+        if (t[i].type == 0) bytes = elems * 4;             /* F32 */
+        else if (t[i].type == 1) bytes = elems * 2;        /* F16 */
+        else if (t[i].type == 8) bytes = elems / 32 * 34;  /* Q8_0 */
+        /* other types: only the start is checked */
+        if (t[i].offset > avail || bytes > avail - t[i].offset) return 0;
+    }
+    return 1;
+}
+
 /* 1. Native GGUF BERT Loader */
+static inline int gguf_read_str_bounded(const uint8_t **pp, const uint8_t *end, char *dst, size_t dst_sz)
+{
+    if (!gguf_has_bytes(*pp, end, 8)) return -1;
+    uint64_t slen = gguf_read_u64(pp);
+    if (!gguf_has_bytes(*pp, end, slen)) return -1;
+    if (dst && dst_sz > 0) {
+        size_t copy = slen < (uint64_t)(dst_sz - 1) ? (size_t)slen : (dst_sz - 1);
+        memcpy(dst, *pp, copy);
+        dst[copy] = '\0';
+    }
+    *pp += slen;
+    return 0;
+}
+
 static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file_sz)
 {
     const uint8_t *p = addr;
+    const uint8_t *end = addr + file_sz;
+    if (!gguf_has_bytes(p, end, 24)) return -5;
     uint32_t magic = gguf_read_u32(&p);
     uint32_t ver   = gguf_read_u32(&p);
     uint64_t n_tensors = gguf_read_u64(&p);
@@ -186,7 +227,6 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
 
     if (magic != GGUF_MAGIC) return -5;
     (void)ver;
-    (void)file_sz;
 
     uint32_t alignment = 32;
     int dim = 384, inter_dim = 1536, n_layers = 6, n_heads = 12, max_seq = 512;
@@ -201,15 +241,23 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
 
     for (uint64_t i = 0; i < n_kv; i++) {
         char key[128];
-        gguf_read_str(&p, key, sizeof(key));
+        if (gguf_read_str_bounded(&p, end, key, sizeof(key)) != 0) return -6;
+        if (!gguf_has_bytes(p, end, 4)) return -6;
         uint32_t vtype = gguf_read_u32(&p);
+        /* The branches below read the value without checks of their own. A few
+         * read a u32 whatever the type, hence the 4 bytes. */
+        const uint8_t *value_end = p;
+        if (gguf_skip_value(&value_end, end, vtype) != 0 || !gguf_has_bytes(p, end, 4)) {
+            fprintf(stderr, "eif_bert: corrupt or unsupported value (type %u) for key '%s'\n", vtype, key);
+            return -6;
+        }
 
         if (strcmp(key, "general.architecture") == 0 && vtype == 8) {
-            gguf_read_str(&p, arch_name, sizeof(arch_name));
+            if (gguf_read_str_bounded(&p, end, arch_name, sizeof(arch_name)) != 0) return -6;
             continue;
         } else if (strcmp(key, "tokenizer.ggml.model") == 0 && vtype == 8) {
             char tm[32];
-            gguf_read_str(&p, tm, sizeof(tm));
+            if (gguf_read_str_bounded(&p, end, tm, sizeof(tm)) != 0) return -6;
             tok_model_bert = (strcmp(tm, "bert") == 0);
             tok_model_unigram = (strcmp(tm, "t5") == 0);
             tok_model_spm = (strcmp(tm, "llama") == 0 || strcmp(tm, "gemma4") == 0);
@@ -250,13 +298,13 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         } else if (strstr(key, "head_count_kv")) {
             if (vtype == 4 || vtype == 5) n_kv_heads = (int)gguf_read_u32(&p);
             else if (vtype == 0 || vtype == 1 || vtype == 7) n_kv_heads = *p++;
-            else if (gguf_skip_value(&p, vtype) != 0) return -6; /* array (gemma-embedding2): per-layer values derived from tensor dims */
+            else if (gguf_skip_value(&p, end, vtype) != 0) return -6; /* array (gemma-embedding2): per-layer values derived from tensor dims */
         } else if (strstr(key, "head_count") && vtype == 4) {
             n_heads = (int)gguf_read_u32(&p);
         } else if (strstr(key, "attention.sliding_window") && !strstr(key, "pattern") && vtype == 4) {
             sliding_window = (int)gguf_read_u32(&p);
         } else if (strstr(key, "rope.freq_base_swa")) {
-            if (vtype == 6) { float f; memcpy(&f, p, 4); p += 4; rope_freq_swa = f; } else if (gguf_skip_value(&p, vtype) != 0) return -6;
+            if (vtype == 6) { float f; memcpy(&f, p, 4); p += 4; rope_freq_swa = f; } else if (gguf_skip_value(&p, end, vtype) != 0) return -6;
         } else if (strstr(key, ".rope.freq_base") && vtype == 6) {
             float f; memcpy(&f, p, 4); p += 4; rope_freq = f;
         } else if ((strstr(key, "rms_epsilon") || strstr(key, "norm_epsilon")) && vtype == 6) {
@@ -268,7 +316,7 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
                 bert->config.use_alibi = (*p++ != 0);
             } else if (vtype == 4) {
                 bert->config.use_alibi = (gguf_read_u32(&p) != 0);
-            } else if (gguf_skip_value(&p, vtype) != 0) return -6;
+            } else if (gguf_skip_value(&p, end, vtype) != 0) return -6;
         } else if (strstr(key, "pooling_type") && vtype == 4) {
             bert->config.pooling_type = (int)gguf_read_u32(&p);
         } else if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0) {
@@ -282,45 +330,57 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         } else if (strcmp(key, "tokenizer.ggml.add_space_prefix") == 0 && vtype == 7) {
             add_space_prefix = (*p++ != 0);
         } else if (strcmp(key, "tokenizer.ggml.merges") == 0 && vtype == 9) {
+            if (!gguf_has_bytes(p, end, 12)) return -6;
             uint32_t itype = gguf_read_u32(&p);
             uint64_t count = gguf_read_u64(&p);
             if (itype != 8) { fprintf(stderr, "eif_bert: tokenizer.ggml.merges is not a string array\n"); return -6; }
+            if (count > (uint64_t)(end - p) / 8 + 1) return -6;
             bert->vocab.merge_strs = (char **)calloc((size_t)count, sizeof(char *));
             if (!bert->vocab.merge_strs) return -8;
             bert->vocab.n_merges = (int)count;
             for (uint64_t mi = 0; mi < count; mi++) {
+                if (!gguf_has_bytes(p, end, 8)) return -6;
                 uint64_t slen = gguf_read_u64(&p);
-                bert->vocab.merge_strs[mi] = (char *)malloc(slen + 1);
+                if (slen == UINT64_MAX || !gguf_has_bytes(p, end, slen)) return -6;
+                bert->vocab.merge_strs[mi] = (char *)malloc((size_t)slen + 1);
                 if (!bert->vocab.merge_strs[mi]) return -8;
-                memcpy(bert->vocab.merge_strs[mi], p, slen);
+                memcpy(bert->vocab.merge_strs[mi], p, (size_t)slen);
                 bert->vocab.merge_strs[mi][slen] = '\0';
                 p += slen;
             }
         } else if (strcmp(key, "tokenizer.ggml.scores") == 0 && vtype == 9) {
+            if (!gguf_has_bytes(p, end, 12)) return -6;
             uint32_t itype = gguf_read_u32(&p);
             uint64_t count = gguf_read_u64(&p);
             if (itype != 6) { fprintf(stderr, "eif_bert: tokenizer.ggml.scores is not float32\n"); return -6; }
+            if (count > (uint64_t)(end - p) / 4) return -6;
             bert->vocab.scores = (float *)malloc((size_t)count * sizeof(float));
             if (!bert->vocab.scores) return -8;
             memcpy(bert->vocab.scores, p, (size_t)count * sizeof(float));
             p += count * 4;
         } else if (strcmp(key, "tokenizer.ggml.tokens") == 0) {
             if (vtype != 9) { fprintf(stderr, "eif_bert: tokenizer.ggml.tokens wrong type %u\n", vtype); return -6; }
+            if (!gguf_has_bytes(p, end, 12)) return -6;
             uint32_t itype = gguf_read_u32(&p);
             uint64_t count = gguf_read_u64(&p);
             (void)itype;
+            if (count > (uint64_t)(end - p) / 8 + 1) return -6;
 
             bert->vocab.vocab_size = (int)count;
-            bert->vocab.tokens = (char **)malloc((size_t)count * sizeof(char *));
+            bert->vocab.tokens = (char **)calloc((size_t)count, sizeof(char *));
+            if (!bert->vocab.tokens) return -8;
             if (bert->vocab.cls_id < 0) bert->vocab.cls_id = 101;
             if (bert->vocab.sep_id < 0) bert->vocab.sep_id = 102;
             if (bert->vocab.unk_id < 0) bert->vocab.unk_id = 100;
             if (bert->vocab.pad_id < 0) bert->vocab.pad_id = 0;
 
             for (uint64_t t = 0; t < count; t++) {
+                if (!gguf_has_bytes(p, end, 8)) return -6;
                 uint64_t slen = gguf_read_u64(&p);
-                bert->vocab.tokens[t] = (char *)malloc(slen + 1);
-                memcpy(bert->vocab.tokens[t], p, slen);
+                if (slen == UINT64_MAX || !gguf_has_bytes(p, end, slen)) return -6;
+                bert->vocab.tokens[t] = (char *)malloc((size_t)slen + 1);
+                if (!bert->vocab.tokens[t]) return -8;
+                memcpy(bert->vocab.tokens[t], p, (size_t)slen);
                 bert->vocab.tokens[t][slen] = '\0';
                 p += slen;
 
@@ -330,28 +390,7 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
                 else if (strcmp(bert->vocab.tokens[t], "[PAD]") == 0 || strcmp(bert->vocab.tokens[t], "<pad>") == 0) bert->vocab.pad_id = (int)t;
             }
         } else {
-            /* Skip metadata value */
-            switch (vtype) {
-                case 0: case 1: case 7: p += 1; break;
-                case 2: case 3: p += 2; break;
-                case 4: case 5: case 6: p += 4; break;
-                case 8: { uint64_t l = gguf_read_u64(&p); p += l; break; }
-                case 10: case 11: case 12: p += 8; break;
-                case 9: {
-                    uint32_t atype = gguf_read_u32(&p);
-                    uint64_t acount = gguf_read_u64(&p);
-                    if (atype == 8) {
-                        for (uint64_t k = 0; k < acount; k++) { uint64_t sl = gguf_read_u64(&p); p += sl; }
-                    } else if (atype == 0 || atype == 1 || atype == 7) p += acount;
-                    else if (atype == 2 || atype == 3) p += acount * 2;
-                    else if (atype == 4 || atype == 5 || atype == 6) p += acount * 4;
-                    else if (atype == 10 || atype == 11 || atype == 12) p += acount * 8;
-                    break;
-                }
-                default:
-                    fprintf(stderr, "eif_bert: unsupported KV type %u for key '%s'\n", vtype, key);
-                    return -6;
-            }
+            p = value_end; /* not used by the loader */
         }
     }
 
@@ -376,6 +415,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     bert->vocab.add_space_prefix = add_space_prefix != 0;
     bert->vocab.lowercase = tok_model_known ? (tok_model_bert != 0) : true;
     { const char *kc = getenv("EIF_SPM_KEEP_CASE"); if (kc && kc[0] == '1') bert->vocab.lowercase = false; }
+    if (alignment == 0) alignment = 32;
+    if (n_heads <= 0) return -6;
     bert->config.norm_eps = rms_eps > 0.0f ? rms_eps : 1e-12f;
     bert->config.head_dim = dim / n_heads;
     bert->config.att_type = 0;
@@ -421,15 +462,26 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     }
 
     /* Parse tensor directory */
-    gguf_tensor_desc_t *tdescs = (gguf_tensor_desc_t *)malloc((size_t)n_tensors * sizeof(gguf_tensor_desc_t));
+    if (n_tensors > (uint64_t)(end - p) / 16 + 1) return -6;
+    gguf_tensor_desc_t *tdescs = (gguf_tensor_desc_t *)calloc((size_t)n_tensors, sizeof(gguf_tensor_desc_t));
     if (!tdescs) return -7;
 
     for (uint64_t t = 0; t < n_tensors; t++) {
-        gguf_read_str(&p, tdescs[t].name, sizeof(tdescs[t].name));
+        if (gguf_read_str_bounded(&p, end, tdescs[t].name, sizeof(tdescs[t].name)) != 0 ||
+            !gguf_has_bytes(p, end, 4)) {
+            free(tdescs);
+            return -6;
+        }
         uint32_t ndims = gguf_read_u32(&p);
+        if (ndims > 16 || !gguf_has_bytes(p, end, (uint64_t)ndims * 8 + 12)) {
+            free(tdescs);
+            return -6;
+        }
         tdescs[t].n_dims = ndims > 4 ? 4 : ndims;
-        for (uint32_t d = 0; d < ndims; d++)
-            tdescs[t].ne[d] = gguf_read_u64(&p);
+        for (uint32_t d = 0; d < ndims; d++) {
+            uint64_t dv = gguf_read_u64(&p);
+            if (d < 4) tdescs[t].ne[d] = dv;
+        }
         tdescs[t].type = gguf_read_u32(&p);
         tdescs[t].offset = gguf_read_u64(&p);
     }
@@ -437,6 +489,12 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     size_t header_len = (size_t)(p - addr);
     size_t data_start_offset = (header_len + alignment - 1) & ~(size_t)(alignment - 1);
     const uint8_t *data_start = addr + data_start_offset;
+    if (data_start_offset > file_sz ||
+        !gguf_tensors_in_file(tdescs, n_tensors, (uint64_t)file_sz - data_start_offset)) {
+        fprintf(stderr, "eif_bert: tensor data runs past the end of the file; the model is incomplete, download it again\n");
+        free(tdescs);
+        return -6;
+    }
 
     if (bert->config.arch_bilge) {
         int rc = eif_bilge_bind(bert, tdescs, (int)n_tensors, data_start);
@@ -758,8 +816,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         }
         bert->weights.output_norm_w = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, "output_norm.weight", NULL);
         /* Q/K RoPE norms carry no bias in this family */
-        memset(bert->weights.q_norm_b, 0, (size_t)n_layers * sizeof(float *));
-        memset(bert->weights.k_norm_b, 0, (size_t)n_layers * sizeof(float *));
+        if (bert->weights.q_norm_b) memset(bert->weights.q_norm_b, 0, (size_t)n_layers * sizeof(float *));
+        if (bert->weights.k_norm_b) memset(bert->weights.k_norm_b, 0, (size_t)n_layers * sizeof(float *));
 
         /* EmbeddingGemma-300m: the two sentence-transformers Dense layers (768->3072->768, no
          * activation) that run after mean pooling. llama.cpp applies them when the GGUF carries them;
@@ -1055,16 +1113,19 @@ static int eif_bert_load_eifm(eif_bert_t *bert, const uint8_t *addr, size_t file
         uint32_t n_tok = *(const uint32_t *)ptr;
         ptr += 4;
         bert->vocab.vocab_size = (int)n_tok;
-        bert->vocab.tokens = (char **)malloc((size_t)n_tok * sizeof(char *));
+        bert->vocab.tokens = (char **)calloc((size_t)n_tok, sizeof(char *));
+        if (!bert->vocab.tokens) return -8;
         bert->vocab.cls_id = 101;
         bert->vocab.sep_id = 102;
         bert->vocab.unk_id = 100;
         bert->vocab.pad_id = 0;
 
-        for (uint32_t t = 0; t < n_tok && ptr < addr + file_sz; t++) {
+        for (uint32_t t = 0; t < n_tok && ptr + 2 <= addr + file_sz; t++) {
             uint16_t tlen = *(const uint16_t *)ptr;
             ptr += 2;
+            if ((size_t)(addr + file_sz - ptr) < tlen) break;
             bert->vocab.tokens[t] = (char *)malloc(tlen + 1);
+            if (!bert->vocab.tokens[t]) return -8;
             memcpy(bert->vocab.tokens[t], ptr, tlen);
             bert->vocab.tokens[t][tlen] = '\0';
             ptr += tlen;
@@ -1170,7 +1231,7 @@ int eif_bert_load(eif_bert_t *bert, const char *model_path)
 
 void eif_bert_free(eif_bert_t *bert)
 {
-    if (!bert || !bert->is_initialized) return;
+    if (!bert) return;
     eif_bilge_free(bert);
 
     if (bert->weights.pos_emb_allocated && bert->weights.pos_emb) {
@@ -1214,13 +1275,24 @@ void eif_bert_free(eif_bert_t *bert)
             if (bert->vocab.tokens[i]) free(bert->vocab.tokens[i]);
         }
         free(bert->vocab.tokens);
+        bert->vocab.tokens = NULL;
+    }
+    if (bert->vocab.scores) {
         free(bert->vocab.scores);
         bert->vocab.scores = NULL;
-        for (int mi = 0; mi < bert->vocab.n_merges; mi++) free(bert->vocab.merge_strs ? bert->vocab.merge_strs[mi] : NULL);
-        free(bert->vocab.merge_strs);
-        free(bert->vocab.merge_hash);
-        bert->vocab.merge_strs = NULL; bert->vocab.merge_hash = NULL; bert->vocab.n_merges = 0;
     }
+    if (bert->vocab.merge_strs) {
+        for (int mi = 0; mi < bert->vocab.n_merges; mi++) {
+            if (bert->vocab.merge_strs[mi]) free(bert->vocab.merge_strs[mi]);
+        }
+        free(bert->vocab.merge_strs);
+        bert->vocab.merge_strs = NULL;
+    }
+    if (bert->vocab.merge_hash) {
+        free(bert->vocab.merge_hash);
+        bert->vocab.merge_hash = NULL;
+    }
+    bert->vocab.n_merges = 0;
     if (bert->vocab.hash_table) {
         free(bert->vocab.hash_table);
     }
@@ -1261,7 +1333,7 @@ void eif_bert_free(eif_bert_t *bert)
 #endif
     }
 
-    bert->is_initialized = false;
+    memset(bert, 0, sizeof(*bert));
 }
 
 /* =============================================================================
