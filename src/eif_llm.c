@@ -9,6 +9,7 @@
 
 #include "eif_llm.h"
 #include "eif_siglip.h"
+#include "eif_gguf_file.h"
 
 #include <ctype.h>
 #include <libgen.h>
@@ -44,74 +45,21 @@ eif_llm_arch_t eif_llm_arch_from_name(const char *a)
 
 static eif_llm_arch_t detect_gguf_arch(const char *model_path)
 {
-    FILE *f = fopen(model_path, "rb");
-    if (!f) return EIF_LLM_ARCH_UNKNOWN;
-
-    uint32_t magic = 0, ver = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (fread(&magic, 4, 1, f) != 1 || fread(&ver, 4, 1, f) != 1 ||
-        fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) {
-        fclose(f);
-        return EIF_LLM_ARCH_UNKNOWN;
-    }
-    if (magic != 0x46554747) {
-        fclose(f);
-        return EIF_LLM_ARCH_UNKNOWN;
-    }
+    gguf_file_t gf;
+    if (gguf_file_open(&gf, model_path) != 0) return EIF_LLM_ARCH_UNKNOWN;
 
     eif_llm_arch_t result = EIF_LLM_ARCH_UNKNOWN;
-    for (uint64_t i = 0; i < n_kv; i++) {
-        uint64_t klen = 0;
-        if (fread(&klen, 8, 1, f) != 1 || klen > 1024) break;
-        char key[256];
-        size_t to_read = klen < sizeof(key) - 1 ? klen : sizeof(key) - 1;
-        if (fread(key, 1, to_read, f) != to_read) break;
-        key[to_read] = '\0';
-        if (klen > to_read) fseek(f, (long)(klen - to_read), SEEK_CUR);
-
-        uint32_t vtype = 0;
-        if (fread(&vtype, 4, 1, f) != 1) break;
-
-        if (strcmp(key, "general.architecture") == 0 && vtype == 8) {
-            uint64_t slen = 0;
-            if (fread(&slen, 8, 1, f) != 1) break;
-            char arch_val[128];
-            size_t sread = slen < sizeof(arch_val) - 1 ? slen : sizeof(arch_val) - 1;
-            if (fread(arch_val, 1, sread, f) != sread) break;
-            arch_val[sread] = '\0';
-
-            result = eif_llm_arch_from_name(arch_val);
-            if (result == EIF_LLM_ARCH_UNKNOWN)
-                fprintf(stderr, "[EIF LLM Error] Unsupported GGUF architecture '%s'\n", arch_val);
-            break;
-        }
-
-        /* Skip other metadata */
-        if (vtype == 0 || vtype == 1 || vtype == 7) fseek(f, 1, SEEK_CUR);
-        else if (vtype == 2 || vtype == 3) fseek(f, 2, SEEK_CUR);
-        else if (vtype == 4 || vtype == 5 || vtype == 6) fseek(f, 4, SEEK_CUR);
-        else if (vtype == 8) {
-            uint64_t sl = 0;
-            if (fread(&sl, 8, 1, f) != 1) break;
-            fseek(f, (long)sl, SEEK_CUR);
-        } else if (vtype >= 10 && vtype <= 12) fseek(f, 8, SEEK_CUR);
-        else if (vtype == 9) {
-            uint32_t atype = 0;
-            uint64_t acount = 0;
-            if (fread(&atype, 4, 1, f) != 1 || fread(&acount, 8, 1, f) != 1) break;
-            if (atype == 8) {
-                for (uint64_t k = 0; k < acount; k++) {
-                    uint64_t sl = 0;
-                    if (fread(&sl, 8, 1, f) != 1) break;
-                    fseek(f, (long)sl, SEEK_CUR);
-                }
-            } else if (atype == 0 || atype == 1 || atype == 7) fseek(f, (long)acount, SEEK_CUR);
-            else if (atype == 2 || atype == 3) fseek(f, (long)(acount * 2), SEEK_CUR);
-            else if (atype == 4 || atype == 5 || atype == 6) fseek(f, (long)(acount * 4), SEEK_CUR);
-            else if (atype >= 10 && atype <= 12) fseek(f, (long)(acount * 8), SEEK_CUR);
-        }
+    gguf_kv_t kv;
+    for (uint64_t i = 0; i < gf.n_kv && gguf_file_next_kv(&gf, &kv) == 0; i++) {
+        if (strcmp(kv.key, "general.architecture") != 0 || kv.type != 8) continue;
+        char arch_val[128];
+        gguf_read_str(&kv.value, arch_val, sizeof(arch_val));
+        result = eif_llm_arch_from_name(arch_val);
+        if (result == EIF_LLM_ARCH_UNKNOWN)
+            fprintf(stderr, "[EIF LLM Error] Unsupported GGUF architecture '%s'\n", arch_val);
+        break;
     }
-    fclose(f);
+    gguf_file_close(&gf);
     return result;
 }
 
@@ -146,22 +94,8 @@ eif_llm_arch_t eif_llm_detect_arch(const char *model_path)
         return detect_gguf_arch(model_path);
     }
 
-    /* Fallback heuristic by filename */
-    if (strstr(model_path, "bert") != NULL || strstr(model_path, "minilm") != NULL) {
-        return EIF_LLM_ARCH_BERT;
-    }
-    if (strstr(model_path, "qwen2") != NULL || strstr(model_path, "qwen2.5") != NULL) {
-        return EIF_LLM_ARCH_QWEN2;
-    }
-    if (strstr(model_path, "qwen") != NULL) {
-        return EIF_LLM_ARCH_QWEN35;
-    }
-    if (strstr(model_path, "smol") != NULL || strstr(model_path, "docling") != NULL ||
-        strstr(model_path, "granite") != NULL || strstr(model_path, "llama") != NULL ||
-        strstr(model_path, "minicpm") != NULL) {
-        return EIF_LLM_ARCH_SMOLLM2;
-    }
-
+    /* Every loader checks one of the magic numbers above. A file without any of them is no model, whatever its name
+     * says (an interrupted download may be all zeros). */
     return EIF_LLM_ARCH_UNKNOWN;
 }
 
@@ -179,8 +113,9 @@ size_t eif_llm_compute_buffer_size(const char *model_path)
     memset(&cfg, 0, sizeof(cfg));
     char arch_buf[64] = {0};
     size_t mem_sz = 0;
-    if (tinyllm_read_gguf_config(model_path, &cfg, arch_buf, sizeof(arch_buf)) == 0 && cfg.dim > 0) {
+    if (tinyllm_read_gguf_config(model_path, &cfg, arch_buf, sizeof(arch_buf)) == 0) {
         mem_sz = tinyllm_memory_size(&cfg);
+        if (mem_sz > SIZE_MAX / 4) return DEFAULT_BUFFER_SIZE; /* eif_llm_load() refuses it */
     } else {
         /* Default activation/KV cache memory heuristic (e.g. 512MB) */
         mem_sz = 512 * 1024 * 1024;
@@ -245,8 +180,10 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
         return -2;
     }
 
-    /* Buffer allocation */
-    if (buffer && buffer_size > 0) {
+    /* Buffer allocation. The encoder maps its file and has scratch memory of its own, it needs none. */
+    if (llm->arch == EIF_LLM_ARCH_BERT && !(buffer && buffer_size > 0)) {
+        llm->owns_buffer = false;
+    } else if (buffer && buffer_size > 0) {
         llm->buffer = (uint8_t *)buffer;
         llm->buffer_size = buffer_size;
         llm->owns_buffer = false;
@@ -359,6 +296,11 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
         }
 
         size_t mem_size = tinyllm_memory_size(&cfg);
+        if (cfg.vocab_size <= 0 || mem_size > SIZE_MAX / 4) {
+            fprintf(stderr, "[EIF LLM Error] Implausible model configuration in %s\n", model_path);
+            if (llm->owns_buffer) free(llm->buffer);
+            return -6;
+        }
 
         /* Ensure buffer has enough space for BOTH runtime state (KV cache/activations)
          * AND model weights. If owns_buffer is true, dynamically expand if needed. */
@@ -427,6 +369,10 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
     char resolved_tok[512] = {0};
     if (tokenizer_path && access(tokenizer_path, F_OK) == 0) {
         snprintf(resolved_tok, sizeof(resolved_tok), "%s", tokenizer_path);
+    } else if (tinyllm_load_gguf_tokenizer(model_path, &llm->tokenizer) == 0) {
+        /* The vocabulary inside a GGUF belongs to the model; a tokenizer.bin next to it may be another model's. */
+        llm->tokenizer_loaded = true;
+        snprintf(llm->tokenizer_path, sizeof(llm->tokenizer_path), "%s (embedded)", model_path);
     } else {
         find_tokenizer_path(model_path, resolved_tok, sizeof(resolved_tok));
     }
@@ -451,19 +397,6 @@ int eif_llm_load(eif_llm_t *llm, const char *model_path, const char *tokenizer_p
             } else {
                 fprintf(stderr, "[EIF LLM Warning] Tokenizer failed to load from %s\n", resolved_tok);
             }
-        }
-    } else {
-        /* Check if model itself has embedded GGUF tokenizer */
-        FILE *mf = fopen(model_path, "rb");
-        if (mf) {
-            uint32_t mmagic = 0;
-            if (fread(&mmagic, 4, 1, mf) == 1 && mmagic == 0x46554747) {
-                if (tinyllm_load_gguf_tokenizer(model_path, &llm->tokenizer) == 0) {
-                    llm->tokenizer_loaded = true;
-                    snprintf(llm->tokenizer_path, sizeof(llm->tokenizer_path), "%s (embedded)", model_path);
-                }
-            }
-            fclose(mf);
         }
     }
 
@@ -621,6 +554,17 @@ int eif_llm_sample(eif_llm_t *llm, float temperature, float top_p)
     #undef MAX_SAMPLE_CANDS
 }
 
+/* Token 2 ends a text only where the vocabulary says so: "</s>" (SentencePiece) or "<|im_end|>" (SmolLM2). In GPT-2
+ * style vocabularies (Qwen2, Llama 3) it is the character "#". */
+static bool token_2_ends_text(const eif_bpe_tokenizer_t *tok)
+{
+    static const char *const ends[] = {"</s>", "<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot_id|>"};
+    if (!tok->vocab || tok->vocab_size <= 2 || !tok->vocab[2]) return false;
+    for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++)
+        if (strcmp(tok->vocab[2], ends[i]) == 0) return true;
+    return false;
+}
+
 int eif_llm_generate(eif_llm_t *llm, const char *prompt, const eif_llm_gen_config_t *cfg,
                      eif_llm_token_callback_fn cb, void *user_data)
 {
@@ -711,7 +655,8 @@ int eif_llm_generate(eif_llm_t *llm, const char *prompt, const eif_llm_gen_confi
         }
 
         if (next_token == conf.eos_token_id || next_token == llm->tokenizer.eos_token_id ||
-            next_token == 248046 || next_token == 248044 || next_token == 2) {
+            next_token == 248046 || next_token == 248044 ||
+            (next_token == 2 && token_2_ends_text(&llm->tokenizer))) {
             break;
         }
 
@@ -871,6 +816,12 @@ int eif_llm_generate_vision_docling_from(eif_llm_t *llm, const eif_llm_vision_in
     if (grid_rows < 1 || grid_rows > 4 || grid_cols < 1 || grid_cols > 4 ||
         vin->n_tokens != (grid_rows * grid_cols + 1) * 64)
         return -3;
+    /* The prompt below is Granite-Docling's: 576-wide visual tokens and special tokens up to 100349. */
+    if (llm->arch != EIF_LLM_ARCH_SMOLLM2 || llm->backend.tinyllm.config.dim != 576 ||
+        llm->backend.tinyllm.config.vocab_size <= 100349) {
+        fprintf(stderr, "[EIF LLM Error] The loaded model is not a Granite-Docling vision model\n");
+        return -5;
+    }
 
     eif_llm_gen_config_t conf;
     memset(&conf, 0, sizeof(conf));
@@ -984,7 +935,10 @@ int eif_llm_generate_vision_docling_from(eif_llm_t *llm, const eif_llm_vision_in
     struct timespec ts0, ts1;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
 
-    tinyllm_forward_batch_embeddings(&llm->backend.tinyllm, batch_embeddings, total_prompt_tokens, 0, true);
+    if (!tinyllm_forward_batch_embeddings(&llm->backend.tinyllm, batch_embeddings, total_prompt_tokens, 0, true)) {
+        free(batch_embeddings);
+        return -4;
+    }
     pos = total_prompt_tokens;
 
     clock_gettime(CLOCK_MONOTONIC, &ts1);

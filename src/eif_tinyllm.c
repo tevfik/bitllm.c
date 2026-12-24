@@ -16,6 +16,7 @@
 #include "eif_tinyllm.h"
 #include "eif_quantize_bitnet.h"
 #include "eif_gguf.h"
+#include "eif_gguf_file.h"
 
 #include <time.h>
 #include <math.h>
@@ -30,13 +31,30 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 
+#define TINYLLM_MAX_ROPE_PAIRS 128 /* rotary pairs per head: the sin/cos tables of the single-token pass */
+
 // =============================================================================
 // Memory Management
 // =============================================================================
 
+/* A configuration comes from a file or from the caller. The bounds are far above any real model; with them no product
+ * of the sizes below overflows 64 bits, and nothing divides by zero. vocab_size may be 0 (a GGUF without a
+ * vocabulary is refused later). */
+static bool tinyllm_config_plausible(const tinyllm_config_t *c)
+{
+    if (!c || c->dim <= 0 || c->dim > (1 << 17) || c->hidden_dim <= 0 || c->hidden_dim > (1 << 20) ||
+        c->n_layers <= 0 || c->n_layers > 1024 || c->n_heads <= 0 || c->n_heads > 4096 ||
+        c->n_kv_heads <= 0 || c->n_kv_heads > c->n_heads || c->n_heads % c->n_kv_heads != 0 ||
+        c->vocab_size < 0 || c->vocab_size > (1 << 25) || c->seq_len <= 0 || c->seq_len > (1 << 20) ||
+        c->head_dim < 0 || c->bitnet_group < 0) return false;
+    int head_dim = c->head_dim > 0 ? c->head_dim : c->dim / c->n_heads;
+    return head_dim >= 1 && head_dim <= 2 * TINYLLM_MAX_ROPE_PAIRS;
+}
+
 size_t tinyllm_memory_size(const tinyllm_config_t *config)
 {
-    size_t size = 0;
+    if (!tinyllm_config_plausible(config)) return SIZE_MAX;
+    uint64_t size = 0;
 
     int head_dim = (config->head_dim > 0) ? config->head_dim : (config->dim / config->n_heads);
     int q_dim = config->n_heads * head_dim;
@@ -44,23 +62,23 @@ size_t tinyllm_memory_size(const tinyllm_config_t *config)
     int max_dim = (q_dim > config->dim) ? q_dim : config->dim;
 
     // Activation buffers
-    size += config->dim * sizeof(float);        // x
-    size += max_dim * sizeof(float);            // xb [max(dim, q_dim)]
-    size += config->dim * sizeof(float);        // xb2
-    size += q_dim * sizeof(float);              // q [q_dim]
-    size += kv_dim * sizeof(float);             // k (kv_dim)
-    size += kv_dim * sizeof(float);             // v (kv_dim)
-    size += config->hidden_dim * sizeof(float); // hb
-    size += config->hidden_dim * sizeof(float); // hb2
-    size += config->vocab_size * sizeof(float); // logits
+    size += (uint64_t)config->dim * sizeof(float);        // x
+    size += (uint64_t)max_dim * sizeof(float);            // xb [max(dim, q_dim)]
+    size += (uint64_t)config->dim * sizeof(float);        // xb2
+    size += (uint64_t)q_dim * sizeof(float);              // q [q_dim]
+    size += (uint64_t)kv_dim * sizeof(float);             // k (kv_dim)
+    size += (uint64_t)kv_dim * sizeof(float);             // v (kv_dim)
+    size += (uint64_t)config->hidden_dim * sizeof(float); // hb
+    size += (uint64_t)config->hidden_dim * sizeof(float); // hb2
+    size += (uint64_t)config->vocab_size * sizeof(float); // logits
 
     // KV cache (per layer: seq_len * kv_dim * 2 for k and v)
-    size += config->n_layers * config->seq_len * kv_dim * 2 * sizeof(float);
+    size += (uint64_t)config->n_layers * config->seq_len * kv_dim * 2 * sizeof(float);
 
     // Attention scores
-    size += config->n_heads * config->seq_len * sizeof(float);
+    size += (uint64_t)config->n_heads * config->seq_len * sizeof(float);
 
-    return size;
+    return size > SIZE_MAX ? SIZE_MAX : (size_t)size;
 }
 
 /* BitNet matmul honouring the optional grouped scales (config.bitnet_group). Grouped scales are stored per matrix
@@ -89,6 +107,7 @@ int tinyllm_init(tinyllm_t *llm, const tinyllm_config_t *config, void *memory_po
                  size_t pool_size)
 {
     memset(llm, 0, sizeof(tinyllm_t));
+    if (!tinyllm_config_plausible(config)) return -1;
     memcpy(&llm->config, config, sizeof(tinyllm_config_t));
 
     size_t required = tinyllm_memory_size(config);
@@ -126,12 +145,12 @@ int tinyllm_init(tinyllm_t *llm, const tinyllm_config_t *config, void *memory_po
     ptr += config->vocab_size;
 
     llm->state.att = ptr;
-    ptr += config->n_heads * config->seq_len;
+    ptr += (size_t)config->n_heads * config->seq_len;
 
     llm->state.key_cache = ptr;
-    ptr += config->n_layers * config->seq_len * kv_dim;
+    ptr += (size_t)config->n_layers * config->seq_len * kv_dim;
     llm->state.value_cache = ptr;
-    ptr += config->n_layers * config->seq_len * kv_dim;
+    ptr += (size_t)config->n_layers * config->seq_len * kv_dim;
 
     if (config->kv_type == 1) {
         llm->state.key_cache_i8 = (int8_t *)llm->state.key_cache;
@@ -139,8 +158,12 @@ int tinyllm_init(tinyllm_t *llm, const tinyllm_config_t *config, void *memory_po
         size_t scale_elems = (size_t)config->n_layers * config->seq_len * config->n_kv_heads;
         llm->state.key_scale = (float *)malloc(scale_elems * sizeof(float));
         llm->state.value_scale = (float *)malloc(scale_elems * sizeof(float));
-        if (llm->state.key_scale) memset(llm->state.key_scale, 0, scale_elems * sizeof(float));
-        if (llm->state.value_scale) memset(llm->state.value_scale, 0, scale_elems * sizeof(float));
+        if (!llm->state.key_scale || !llm->state.value_scale) {
+            tinyllm_free(llm);
+            return -1;
+        }
+        memset(llm->state.key_scale, 0, scale_elems * sizeof(float));
+        memset(llm->state.value_scale, 0, scale_elems * sizeof(float));
     } else {
         llm->state.key_cache_i8 = NULL;
         llm->state.value_cache_i8 = NULL;
@@ -173,9 +196,9 @@ void tinyllm_reset(tinyllm_t *llm)
     int kv_dim = llm->config.n_kv_heads * head_dim;
 
     memset(llm->state.key_cache, 0,
-           llm->config.n_layers * llm->config.seq_len * kv_dim * sizeof(float));
+           (size_t)llm->config.n_layers * llm->config.seq_len * kv_dim * sizeof(float));
     memset(llm->state.value_cache, 0,
-           llm->config.n_layers * llm->config.seq_len * kv_dim * sizeof(float));
+           (size_t)llm->config.n_layers * llm->config.seq_len * kv_dim * sizeof(float));
 
     if (llm->state.key_scale) {
         size_t scale_elems = (size_t)llm->config.n_layers * llm->config.seq_len * llm->config.n_kv_heads;
@@ -394,10 +417,10 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
 
     /* Precompute RoPE cos/sin for this position (once for all layers) */
     int half_head = head_dim / 2;
-    float rope_cos[128];
-    float rope_sin[128];
+    float rope_cos[TINYLLM_MAX_ROPE_PAIRS];
+    float rope_sin[TINYLLM_MAX_ROPE_PAIRS];
     float rope_theta = (p->rope_theta > 0.0f) ? p->rope_theta : ((p->vocab_size > 120000) ? 5000000.0f : ((p->vocab_size > 60000) ? 100000.0f : 10000.0f));
-    for (int j = 0; j < half_head && j < 128; j++) {
+    for (int j = 0; j < half_head && j < TINYLLM_MAX_ROPE_PAIRS; j++) {
         float freq = 1.0f / powf(rope_theta, (float)(2 * j) / (float)head_dim);
         float val = (float)pos * freq;
         rope_cos[j] = cosf(val);
@@ -409,10 +432,10 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
     for (int l = 0; l < p->n_layers; l++) {
         float rms_eps = (p->vocab_size > 120000) ? 1e-6f : 1e-5f;
         // Attention RMSNorm
-        rmsnorm(s->xb, s->x, w->rms_att_weight + l * dim, dim, rms_eps);
+        rmsnorm(s->xb, s->x, w->rms_att_weight + (size_t)l * dim, dim, rms_eps);
 
         // QKV matmuls
-        int loff = l * p->seq_len * kv_dim;
+        size_t loff = (size_t)l * p->seq_len * kv_dim;
 
         float *k = s->key_cache + loff + pos * kv_dim;
         float *v = s->value_cache + loff + pos * kv_dim;
@@ -426,42 +449,42 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
             const int8_t *w_wq = (const int8_t *)w->wq;
             const int8_t *w_wk = (const int8_t *)w->wk;
             const int8_t *w_wv = (const int8_t *)w->wv;
-            tinyllm_matmul_int8_rowscale(s->q, w_wq + l * q_dim * dim, s->xb, dim, q_dim,
-                                         w->attn_scale + l * attn_scales_per_layer);
-            tinyllm_matmul_int8_rowscale(k, w_wk + l * kv_dim * dim, s->xb, dim, kv_dim,
-                                         w->attn_scale + l * attn_scales_per_layer + wk_offset);
-            tinyllm_matmul_int8_rowscale(v, w_wv + l * kv_dim * dim, s->xb, dim, kv_dim,
-                                         w->attn_scale + l * attn_scales_per_layer + wv_offset);
+            tinyllm_matmul_int8_rowscale(s->q, w_wq + (size_t)l * q_dim * dim, s->xb, dim, q_dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer);
+            tinyllm_matmul_int8_rowscale(k, w_wk + (size_t)l * kv_dim * dim, s->xb, dim, kv_dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer + wk_offset);
+            tinyllm_matmul_int8_rowscale(v, w_wv + (size_t)l * kv_dim * dim, s->xb, dim, kv_dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer + wv_offset);
         } else if (p->qtype == TINYLLM_QTYPE_INT4) {
             uint8_t *w_wq = (uint8_t *)w->wq;
             uint8_t *w_wk = (uint8_t *)w->wk;
             uint8_t *w_wv = (uint8_t *)w->wv;
             int dim_packed = (dim + 1) / 2;
-            tinyllm_matmul_int4(s->q, w_wq + l * q_dim * dim_packed, s->xb, dim, q_dim,
-                                w->attn_scale + l * attn_scales_per_layer);
-            tinyllm_matmul_int4(k, w_wk + l * kv_dim * dim_packed, s->xb, dim, kv_dim,
-                                w->attn_scale + l * attn_scales_per_layer + wk_offset);
-            tinyllm_matmul_int4(v, w_wv + l * kv_dim * dim_packed, s->xb, dim, kv_dim,
-                                w->attn_scale + l * attn_scales_per_layer + wv_offset);
+            tinyllm_matmul_int4(s->q, w_wq + (size_t)l * q_dim * dim_packed, s->xb, dim, q_dim,
+                                w->attn_scale + (size_t)l * attn_scales_per_layer);
+            tinyllm_matmul_int4(k, w_wk + (size_t)l * kv_dim * dim_packed, s->xb, dim, kv_dim,
+                                w->attn_scale + (size_t)l * attn_scales_per_layer + wk_offset);
+            tinyllm_matmul_int4(v, w_wv + (size_t)l * kv_dim * dim_packed, s->xb, dim, kv_dim,
+                                w->attn_scale + (size_t)l * attn_scales_per_layer + wv_offset);
         } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
             uint8_t *w_wq = (uint8_t *)w->wq;
             uint8_t *w_wk = (uint8_t *)w->wk;
             uint8_t *w_wv = (uint8_t *)w->wv;
             int dim_packed = (dim + 3) / 4;
             tl_bitnet_rotate(llm, s->xb, w->had_signs_dim, dim);
-            tl_bitnet_mm(llm, TL_BN_WQ, l, s->q, w_wq + l * q_dim * dim_packed, s->xb, dim, q_dim,
-                                     w->attn_scale + l * attn_scales_per_layer);
-            tl_bitnet_mm(llm, TL_BN_WK, l, k, w_wk + l * kv_dim * dim_packed, s->xb, dim, kv_dim,
-                                     w->attn_scale + l * attn_scales_per_layer + wk_offset);
-            tl_bitnet_mm(llm, TL_BN_WV, l, v, w_wv + l * kv_dim * dim_packed, s->xb, dim, kv_dim,
-                                     w->attn_scale + l * attn_scales_per_layer + wv_offset);
+            tl_bitnet_mm(llm, TL_BN_WQ, l, s->q, w_wq + (size_t)l * q_dim * dim_packed, s->xb, dim, q_dim,
+                                     w->attn_scale + (size_t)l * attn_scales_per_layer);
+            tl_bitnet_mm(llm, TL_BN_WK, l, k, w_wk + (size_t)l * kv_dim * dim_packed, s->xb, dim, kv_dim,
+                                     w->attn_scale + (size_t)l * attn_scales_per_layer + wk_offset);
+            tl_bitnet_mm(llm, TL_BN_WV, l, v, w_wv + (size_t)l * kv_dim * dim_packed, s->xb, dim, kv_dim,
+                                     w->attn_scale + (size_t)l * attn_scales_per_layer + wv_offset);
         } else {
             float *w_wq = (float *)w->wq;
             float *w_wk = (float *)w->wk;
             float *w_wv = (float *)w->wv;
-            matmul(s->q, s->xb, w_wq + l * q_dim * dim, dim, q_dim);
-            matmul(k, s->xb, w_wk + l * kv_dim * dim, dim, kv_dim);
-            matmul(v, s->xb, w_wv + l * kv_dim * dim, dim, kv_dim);
+            matmul(s->q, s->xb, w_wq + (size_t)l * q_dim * dim, dim, q_dim);
+            matmul(k, s->xb, w_wk + (size_t)l * kv_dim * dim, dim, kv_dim);
+            matmul(v, s->xb, w_wv + (size_t)l * kv_dim * dim, dim, kv_dim);
         }
 
         // Add QKV biases if present (Qwen / Qwen2 architecture)
@@ -508,7 +531,7 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
 
         // Quantize key and value to INT8 if enabled (75% memory bandwidth reduction)
         if (p->kv_type == 1 && s->key_cache_i8) {
-            int loff_scale = l * p->seq_len * p->n_kv_heads;
+            size_t loff_scale = (size_t)l * p->seq_len * p->n_kv_heads;
             for (int h_kv = 0; h_kv < p->n_kv_heads; h_kv++) {
                 float *kh = k + h_kv * head_dim;
                 int8_t *kh_i8 = s->key_cache_i8 + loff + pos * kv_dim + h_kv * head_dim;
@@ -562,7 +585,7 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
             for (int t = 0; t <= pos; t++) {
                 if (p->kv_type == 1 && s->key_cache_i8) {
                     int8_t *k_t_i8 = s->key_cache_i8 + loff + t * kv_dim + (h / kv_mul) * head_dim;
-                    int loff_scale = l * p->seq_len * p->n_kv_heads;
+                    size_t loff_scale = (size_t)l * p->seq_len * p->n_kv_heads;
                     float k_scale = s->key_scale[loff_scale + t * p->n_kv_heads + (h / kv_mul)];
                     float score = 0.0f;
                     for (int i = 0; i < head_dim; i++) {
@@ -617,7 +640,7 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
             for (int t = 0; t <= pos; t++) {
                 if (p->kv_type == 1 && s->value_cache_i8) {
                     int8_t *v_t_i8 = s->value_cache_i8 + loff + t * kv_dim + (h / kv_mul) * head_dim;
-                    int loff_scale = l * p->seq_len * p->n_kv_heads;
+                    size_t loff_scale = (size_t)l * p->seq_len * p->n_kv_heads;
                     float v_scale = s->value_scale[loff_scale + t * p->n_kv_heads + (h / kv_mul)];
                     float a = att[t] * v_scale;
                     for (int i = 0; i < head_dim; i++) {
@@ -658,24 +681,24 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
         // Output projection
         if (p->qtype == TINYLLM_QTYPE_INT8) {
             const int8_t *w_wo = (const int8_t *)w->wo;
-            tinyllm_matmul_int8_rowscale(s->xb2, w_wo + l * dim * q_dim, s->xb, q_dim, dim,
-                                         w->attn_scale + l * attn_scales_per_layer + wo_offset);
+            tinyllm_matmul_int8_rowscale(s->xb2, w_wo + (size_t)l * dim * q_dim, s->xb, q_dim, dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer + wo_offset);
         } else if (p->qtype == TINYLLM_QTYPE_INT4) {
             uint8_t *w_wo = (uint8_t *)w->wo;
             int q_dim_packed = (q_dim + 1) / 2;
-            tinyllm_matmul_int4(s->xb2, w_wo + l * dim * q_dim_packed, s->xb, q_dim, dim,
-                                w->attn_scale + l * attn_scales_per_layer + wo_offset);
+            tinyllm_matmul_int4(s->xb2, w_wo + (size_t)l * dim * q_dim_packed, s->xb, q_dim, dim,
+                                w->attn_scale + (size_t)l * attn_scales_per_layer + wo_offset);
         } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
-            float *sub_w = w->rms_sub_att_weight ? (w->rms_sub_att_weight + l * q_dim) : NULL;
+            float *sub_w = w->rms_sub_att_weight ? (w->rms_sub_att_weight + (size_t)l * q_dim) : NULL;
             rmsnorm(s->xb, s->xb, sub_w, q_dim, 1e-5f);
             uint8_t *w_wo = (uint8_t *)w->wo;
             int q_dim_packed = (q_dim + 3) / 4;
             tl_bitnet_rotate(llm, s->xb, w->had_signs_q, q_dim);
-            tl_bitnet_mm(llm, TL_BN_WO, l, s->xb2, w_wo + l * dim * q_dim_packed, s->xb, q_dim, dim,
-                                     w->attn_scale + l * attn_scales_per_layer + wo_offset);
+            tl_bitnet_mm(llm, TL_BN_WO, l, s->xb2, w_wo + (size_t)l * dim * q_dim_packed, s->xb, q_dim, dim,
+                                     w->attn_scale + (size_t)l * attn_scales_per_layer + wo_offset);
         } else {
             float *w_wo = (float *)w->wo;
-            matmul(s->xb2, s->xb, w_wo + l * dim * q_dim, q_dim, dim);
+            matmul(s->xb2, s->xb, w_wo + (size_t)l * dim * q_dim, q_dim, dim);
         }
 
         // Residual with AVX-512 / AVX2 / NEON vectorization
@@ -703,38 +726,38 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
 #endif
 
         // FFN RMSNorm
-        rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * dim, dim, rms_eps);
+        rmsnorm(s->xb, s->x, w->rms_ffn_weight + (size_t)l * dim, dim, rms_eps);
 
         // FFN: SwiGLU
         if (p->qtype == TINYLLM_QTYPE_INT8) {
             const int8_t *w_w1 = (const int8_t *)w->w1;
             const int8_t *w_w3 = (const int8_t *)w->w3;
-            tinyllm_matmul_int8_rowscale(s->hb, w_w1 + l * hidden_dim * dim, s->xb, dim, hidden_dim,
-                                         w->ffn_scale + l * (hidden_dim * 2 + dim));
-            tinyllm_matmul_int8_rowscale(s->hb2, w_w3 + l * hidden_dim * dim, s->xb, dim, hidden_dim,
-                                         w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim);
+            tinyllm_matmul_int8_rowscale(s->hb, w_w1 + (size_t)l * hidden_dim * dim, s->xb, dim, hidden_dim,
+                                         w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim));
+            tinyllm_matmul_int8_rowscale(s->hb2, w_w3 + (size_t)l * hidden_dim * dim, s->xb, dim, hidden_dim,
+                                         w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim);
         } else if (p->qtype == TINYLLM_QTYPE_INT4) {
             uint8_t *w_w1 = (uint8_t *)w->w1;
             uint8_t *w_w3 = (uint8_t *)w->w3;
             int dim_packed = (dim + 1) / 2;
-            tinyllm_matmul_int4(s->hb, w_w1 + l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
-                                w->ffn_scale + l * (hidden_dim * 2 + dim));
-            tinyllm_matmul_int4(s->hb2, w_w3 + l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
-                                w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim);
+            tinyllm_matmul_int4(s->hb, w_w1 + (size_t)l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
+                                w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim));
+            tinyllm_matmul_int4(s->hb2, w_w3 + (size_t)l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
+                                w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim);
         } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
             uint8_t *w_w1 = (uint8_t *)w->w1;
             uint8_t *w_w3 = (uint8_t *)w->w3;
             int dim_packed = (dim + 3) / 4;
             tl_bitnet_rotate(llm, s->xb, w->had_signs_dim, dim);
-            tl_bitnet_mm(llm, TL_BN_W1, l, s->hb, w_w1 + l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
-                                     w->ffn_scale + l * (hidden_dim * 2 + dim));
-            tl_bitnet_mm(llm, TL_BN_W3, l, s->hb2, w_w3 + l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
-                                     w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim);
+            tl_bitnet_mm(llm, TL_BN_W1, l, s->hb, w_w1 + (size_t)l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
+                                     w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim));
+            tl_bitnet_mm(llm, TL_BN_W3, l, s->hb2, w_w3 + (size_t)l * hidden_dim * dim_packed, s->xb, dim, hidden_dim,
+                                     w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim);
         } else {
             float *w_w1 = (float *)w->w1;
             float *w_w3 = (float *)w->w3;
-            matmul(s->hb, s->xb, w_w1 + l * dim * hidden_dim, dim, hidden_dim);
-            matmul(s->hb2, s->xb, w_w3 + l * dim * hidden_dim, dim, hidden_dim);
+            matmul(s->hb, s->xb, w_w1 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
+            matmul(s->hb2, s->xb, w_w3 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
         }
 
 #if defined(__AVX2__)
@@ -783,24 +806,24 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
 
         if (p->qtype == TINYLLM_QTYPE_INT8) {
             const int8_t *w_w2 = (const int8_t *)w->w2;
-            tinyllm_matmul_int8_rowscale(s->xb, w_w2 + l * dim * hidden_dim, s->hb, hidden_dim, dim,
-                                         w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim * 2);
+            tinyllm_matmul_int8_rowscale(s->xb, w_w2 + (size_t)l * dim * hidden_dim, s->hb, hidden_dim, dim,
+                                         w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim * 2);
         } else if (p->qtype == TINYLLM_QTYPE_INT4) {
             uint8_t *w_w2 = (uint8_t *)w->w2;
             int hidden_dim_packed = (hidden_dim + 1) / 2;
-            tinyllm_matmul_int4(s->xb, w_w2 + l * dim * hidden_dim_packed, s->hb, hidden_dim, dim,
-                                w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim * 2);
+            tinyllm_matmul_int4(s->xb, w_w2 + (size_t)l * dim * hidden_dim_packed, s->hb, hidden_dim, dim,
+                                w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim * 2);
         } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
-            float *sub_w = w->rms_sub_ffn_weight ? (w->rms_sub_ffn_weight + l * hidden_dim) : NULL;
+            float *sub_w = w->rms_sub_ffn_weight ? (w->rms_sub_ffn_weight + (size_t)l * hidden_dim) : NULL;
             rmsnorm(s->hb, s->hb, sub_w, hidden_dim, 1e-5f);
             uint8_t *w_w2 = (uint8_t *)w->w2;
             int hidden_dim_packed = (hidden_dim + 3) / 4;
             tl_bitnet_rotate(llm, s->hb, w->had_signs_hidden, hidden_dim);
-            tl_bitnet_mm(llm, TL_BN_W2, l, s->xb, w_w2 + l * dim * hidden_dim_packed, s->hb, hidden_dim, dim,
-                                     w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim * 2);
+            tl_bitnet_mm(llm, TL_BN_W2, l, s->xb, w_w2 + (size_t)l * dim * hidden_dim_packed, s->hb, hidden_dim, dim,
+                                     w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim * 2);
         } else {
             float *w_w2 = (float *)w->w2;
-            matmul(s->xb, s->hb, w_w2 + l * hidden_dim * dim, hidden_dim, dim);
+            matmul(s->xb, s->hb, w_w2 + (size_t)l * hidden_dim * dim, hidden_dim, dim);
         }
 
         // Residual with AVX-512 / AVX2 / NEON vectorization
@@ -873,6 +896,10 @@ void tinyllm_get_token_embedding(tinyllm_t *llm, tinyllm_token_t token, float *o
     tinyllm_weights_t *w = &llm->weights;
     int dim = p->dim;
 
+    if (token < 0 || token >= p->vocab_size) { /* no such row in the table */
+        memset(out_emb, 0, (size_t)dim * sizeof(float));
+        return;
+    }
     if (p->qtype == TINYLLM_QTYPE_INT8) {
         const int8_t *w_token_embedding = (const int8_t *)w->token_embedding;
         const int8_t *row = w_token_embedding + (size_t)token * dim;
@@ -895,7 +922,7 @@ void tinyllm_get_token_embedding(tinyllm_t *llm, tinyllm_token_t token, float *o
         for (int i = 0; i < dim; i++) {
             int packed_idx = i / 2;
             int nibble = i % 2;
-            uint8_t packed = w_token_embedding[token * dim_packed + packed_idx];
+            uint8_t packed = w_token_embedding[(size_t)token * dim_packed + packed_idx];
             int8_t val = nibble == 0 ? ((packed >> 4) & 0x0F) - 8 : (packed & 0x0F) - 8;
             out_emb[i] = val * w->token_embedding_scale[token];
         }
@@ -917,14 +944,16 @@ void tinyllm_get_token_embedding(tinyllm_t *llm, tinyllm_token_t token, float *o
 #endif
     } else {
         float *w_token_embedding = (float *)w->token_embedding;
-        float *content_row = w_token_embedding + token * dim;
+        float *content_row = w_token_embedding + (size_t)token * dim;
         memcpy(out_emb, content_row, dim * sizeof(float));
     }
 }
 
-static void tinyllm_embed_lookup(tinyllm_t *llm, tinyllm_token_t token)
+static bool tinyllm_embed_lookup(tinyllm_t *llm, tinyllm_token_t token)
 {
+    if (!llm || token < 0 || token >= llm->config.vocab_size) return false;
     tinyllm_get_token_embedding(llm, token, llm->state.x);
+    return true;
 }
 
 float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings, int n_tokens, int start_pos, bool compute_last_logits)
@@ -937,7 +966,7 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
     tinyllm_weights_t *w = &llm->weights;
     tinyllm_state_t *s = &llm->state;
 
-    if (start_pos + n_tokens > p->seq_len) {
+    if (start_pos < 0 || start_pos > p->seq_len || n_tokens > p->seq_len - start_pos) {
         fprintf(stderr, "Error: tinyllm_forward_batch_embeddings: batch exceeds seq_len (%d + %d > %d)\n",
                 start_pos, n_tokens, p->seq_len);
         return NULL;
@@ -1014,7 +1043,7 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
 
     /* Process Layer-by-Layer: Layer weights stay in CPU cache across all sequence tokens */
     for (int l = 0; l < p->n_layers; l++) {
-        int loff = l * p->seq_len * kv_dim;
+        size_t loff = (size_t)l * p->seq_len * kv_dim;
 
         /* Step 1: RMSNorm + QKV Projection + RoPE + store into KV cache */
         #pragma omp parallel for schedule(dynamic, 8) if(!omp_in_parallel() && n_tokens >= 8)
@@ -1027,49 +1056,49 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
             float *v_tok = s->value_cache + loff + pos * kv_dim;
 
             // RMSNorm
-            rmsnorm(xb_tok, x_tok, w->rms_att_weight + l * dim, dim, rms_eps);
+            rmsnorm(xb_tok, x_tok, w->rms_att_weight + (size_t)l * dim, dim, rms_eps);
 
             // QKV Matmuls
             if (p->qtype == TINYLLM_QTYPE_INT8) {
                 const int8_t *w_wq = (const int8_t *)w->wq;
                 const int8_t *w_wk = (const int8_t *)w->wk;
                 const int8_t *w_wv = (const int8_t *)w->wv;
-                tinyllm_matmul_int8_rowscale(q_tok, w_wq + l * q_dim * dim, xb_tok, dim, q_dim,
-                                             w->attn_scale + l * attn_scales_per_layer);
-                tinyllm_matmul_int8_rowscale(k_tok, w_wk + l * kv_dim * dim, xb_tok, dim, kv_dim,
-                                             w->attn_scale + l * attn_scales_per_layer + wk_offset);
-                tinyllm_matmul_int8_rowscale(v_tok, w_wv + l * kv_dim * dim, xb_tok, dim, kv_dim,
-                                             w->attn_scale + l * attn_scales_per_layer + wv_offset);
+                tinyllm_matmul_int8_rowscale(q_tok, w_wq + (size_t)l * q_dim * dim, xb_tok, dim, q_dim,
+                                             w->attn_scale + (size_t)l * attn_scales_per_layer);
+                tinyllm_matmul_int8_rowscale(k_tok, w_wk + (size_t)l * kv_dim * dim, xb_tok, dim, kv_dim,
+                                             w->attn_scale + (size_t)l * attn_scales_per_layer + wk_offset);
+                tinyllm_matmul_int8_rowscale(v_tok, w_wv + (size_t)l * kv_dim * dim, xb_tok, dim, kv_dim,
+                                             w->attn_scale + (size_t)l * attn_scales_per_layer + wv_offset);
             } else if (p->qtype == TINYLLM_QTYPE_INT4) {
                 uint8_t *w_wq = (uint8_t *)w->wq;
                 uint8_t *w_wk = (uint8_t *)w->wk;
                 uint8_t *w_wv = (uint8_t *)w->wv;
                 int dim_packed = (dim + 1) / 2;
-                tinyllm_matmul_int4(q_tok, w_wq + l * q_dim * dim_packed, xb_tok, dim, q_dim,
-                                    w->attn_scale + l * attn_scales_per_layer);
-                tinyllm_matmul_int4(k_tok, w_wk + l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
-                                    w->attn_scale + l * attn_scales_per_layer + wk_offset);
-                tinyllm_matmul_int4(v_tok, w_wv + l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
-                                    w->attn_scale + l * attn_scales_per_layer + wv_offset);
+                tinyllm_matmul_int4(q_tok, w_wq + (size_t)l * q_dim * dim_packed, xb_tok, dim, q_dim,
+                                    w->attn_scale + (size_t)l * attn_scales_per_layer);
+                tinyllm_matmul_int4(k_tok, w_wk + (size_t)l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
+                                    w->attn_scale + (size_t)l * attn_scales_per_layer + wk_offset);
+                tinyllm_matmul_int4(v_tok, w_wv + (size_t)l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
+                                    w->attn_scale + (size_t)l * attn_scales_per_layer + wv_offset);
             } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
                 uint8_t *w_wq = (uint8_t *)w->wq;
                 uint8_t *w_wk = (uint8_t *)w->wk;
                 uint8_t *w_wv = (uint8_t *)w->wv;
                 int dim_packed = (dim + 3) / 4;
                 tl_bitnet_rotate(llm, xb_tok, w->had_signs_dim, dim);
-                tl_bitnet_mm(llm, TL_BN_WQ, l, q_tok, w_wq + l * q_dim * dim_packed, xb_tok, dim, q_dim,
-                                         w->attn_scale + l * attn_scales_per_layer);
-                tl_bitnet_mm(llm, TL_BN_WK, l, k_tok, w_wk + l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
-                                         w->attn_scale + l * attn_scales_per_layer + wk_offset);
-                tl_bitnet_mm(llm, TL_BN_WV, l, v_tok, w_wv + l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
-                                         w->attn_scale + l * attn_scales_per_layer + wv_offset);
+                tl_bitnet_mm(llm, TL_BN_WQ, l, q_tok, w_wq + (size_t)l * q_dim * dim_packed, xb_tok, dim, q_dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer);
+                tl_bitnet_mm(llm, TL_BN_WK, l, k_tok, w_wk + (size_t)l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer + wk_offset);
+                tl_bitnet_mm(llm, TL_BN_WV, l, v_tok, w_wv + (size_t)l * kv_dim * dim_packed, xb_tok, dim, kv_dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer + wv_offset);
             } else {
                 float *w_wq = (float *)w->wq;
                 float *w_wk = (float *)w->wk;
                 float *w_wv = (float *)w->wv;
-                matmul(q_tok, xb_tok, w_wq + l * q_dim * dim, dim, q_dim);
-                matmul(k_tok, xb_tok, w_wk + l * kv_dim * dim, dim, kv_dim);
-                matmul(v_tok, xb_tok, w_wv + l * kv_dim * dim, dim, kv_dim);
+                matmul(q_tok, xb_tok, w_wq + (size_t)l * q_dim * dim, dim, q_dim);
+                matmul(k_tok, xb_tok, w_wk + (size_t)l * kv_dim * dim, dim, kv_dim);
+                matmul(v_tok, xb_tok, w_wv + (size_t)l * kv_dim * dim, dim, kv_dim);
             }
 
             // Add QKV biases if present
@@ -1118,7 +1147,7 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
 
             // INT8 KV cache quantization if enabled
             if (p->kv_type == 1 && s->key_cache_i8) {
-                int loff_scale = l * p->seq_len * p->n_kv_heads;
+                size_t loff_scale = (size_t)l * p->seq_len * p->n_kv_heads;
                 for (int h_kv = 0; h_kv < p->n_kv_heads; h_kv++) {
                     float *kh = k_tok + h_kv * head_dim;
                     int8_t *kh_i8 = s->key_cache_i8 + loff + pos * kv_dim + h_kv * head_dim;
@@ -1173,7 +1202,7 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
                 for (int t = 0; t <= pos; t++) {
                     if (p->kv_type == 1 && s->key_cache_i8) {
                         int8_t *k_t_i8 = s->key_cache_i8 + loff + t * kv_dim + (h / kv_mul) * head_dim;
-                        int loff_scale = l * p->seq_len * p->n_kv_heads;
+                        size_t loff_scale = (size_t)l * p->seq_len * p->n_kv_heads;
                         float k_scale = s->key_scale[loff_scale + t * p->n_kv_heads + (h / kv_mul)];
                         float score = 0.0f;
                         for (int d = 0; d < head_dim; d++) {
@@ -1228,7 +1257,7 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
                 for (int t = 0; t <= pos; t++) {
                     if (p->kv_type == 1 && s->value_cache_i8) {
                         int8_t *v_t_i8 = s->value_cache_i8 + loff + t * kv_dim + (h / kv_mul) * head_dim;
-                        int loff_scale = l * p->seq_len * p->n_kv_heads;
+                        size_t loff_scale = (size_t)l * p->seq_len * p->n_kv_heads;
                         float v_scale = s->value_scale[loff_scale + t * p->n_kv_heads + (h / kv_mul)];
                         float a = local_att[t] * v_scale;
                         for (int d = 0; d < head_dim; d++) {
@@ -1276,24 +1305,24 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
 
             if (p->qtype == TINYLLM_QTYPE_INT8) {
                 const int8_t *w_wo = (const int8_t *)w->wo;
-                tinyllm_matmul_int8_rowscale(xb2_tok, w_wo + l * dim * q_dim, xb_tok, q_dim, dim,
-                                             w->attn_scale + l * attn_scales_per_layer + wo_offset);
+                tinyllm_matmul_int8_rowscale(xb2_tok, w_wo + (size_t)l * dim * q_dim, xb_tok, q_dim, dim,
+                                             w->attn_scale + (size_t)l * attn_scales_per_layer + wo_offset);
             } else if (p->qtype == TINYLLM_QTYPE_INT4) {
                 uint8_t *w_wo = (uint8_t *)w->wo;
                 int q_dim_packed = (q_dim + 1) / 2;
-                tinyllm_matmul_int4(xb2_tok, w_wo + l * dim * q_dim_packed, xb_tok, q_dim, dim,
-                                    w->attn_scale + l * attn_scales_per_layer + wo_offset);
+                tinyllm_matmul_int4(xb2_tok, w_wo + (size_t)l * dim * q_dim_packed, xb_tok, q_dim, dim,
+                                    w->attn_scale + (size_t)l * attn_scales_per_layer + wo_offset);
             } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
-                float *sub_w = w->rms_sub_att_weight ? (w->rms_sub_att_weight + l * q_dim) : NULL;
+                float *sub_w = w->rms_sub_att_weight ? (w->rms_sub_att_weight + (size_t)l * q_dim) : NULL;
                 rmsnorm(xb_tok, xb_tok, sub_w, q_dim, 1e-5f);
                 uint8_t *w_wo = (uint8_t *)w->wo;
                 int q_dim_packed = (q_dim + 3) / 4;
                 tl_bitnet_rotate(llm, xb_tok, w->had_signs_q, q_dim);
-                tl_bitnet_mm(llm, TL_BN_WO, l, xb2_tok, w_wo + l * dim * q_dim_packed, xb_tok, q_dim, dim,
-                                         w->attn_scale + l * attn_scales_per_layer + wo_offset);
+                tl_bitnet_mm(llm, TL_BN_WO, l, xb2_tok, w_wo + (size_t)l * dim * q_dim_packed, xb_tok, q_dim, dim,
+                                         w->attn_scale + (size_t)l * attn_scales_per_layer + wo_offset);
             } else {
                 float *w_wo = (float *)w->wo;
-                matmul(xb2_tok, xb_tok, w_wo + l * dim * q_dim, q_dim, dim);
+                matmul(xb2_tok, xb_tok, w_wo + (size_t)l * dim * q_dim, q_dim, dim);
             }
 
 #if defined(__AVX512F__)
@@ -1329,38 +1358,38 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
             float *hb2_tok = seq_hb2 + i * hidden_dim;
 
             // FFN RMSNorm
-            rmsnorm(xb_tok, x_tok, w->rms_ffn_weight + l * dim, dim, rms_eps);
+            rmsnorm(xb_tok, x_tok, w->rms_ffn_weight + (size_t)l * dim, dim, rms_eps);
 
             // SwiGLU Projections
             if (p->qtype == TINYLLM_QTYPE_INT8) {
                 const int8_t *w_w1 = (const int8_t *)w->w1;
                 const int8_t *w_w3 = (const int8_t *)w->w3;
-                tinyllm_matmul_int8_rowscale(hb_tok, w_w1 + l * hidden_dim * dim, xb_tok, dim, hidden_dim,
-                                             w->ffn_scale + l * (hidden_dim * 2 + dim));
-                tinyllm_matmul_int8_rowscale(hb2_tok, w_w3 + l * hidden_dim * dim, xb_tok, dim, hidden_dim,
-                                             w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim);
+                tinyllm_matmul_int8_rowscale(hb_tok, w_w1 + (size_t)l * hidden_dim * dim, xb_tok, dim, hidden_dim,
+                                             w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim));
+                tinyllm_matmul_int8_rowscale(hb2_tok, w_w3 + (size_t)l * hidden_dim * dim, xb_tok, dim, hidden_dim,
+                                             w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim);
             } else if (p->qtype == TINYLLM_QTYPE_INT4) {
                 uint8_t *w_w1 = (uint8_t *)w->w1;
                 uint8_t *w_w3 = (uint8_t *)w->w3;
                 int dim_packed = (dim + 1) / 2;
-                tinyllm_matmul_int4(hb_tok, w_w1 + l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
-                                    w->ffn_scale + l * (hidden_dim * 2 + dim));
-                tinyllm_matmul_int4(hb2_tok, w_w3 + l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
-                                    w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim);
+                tinyllm_matmul_int4(hb_tok, w_w1 + (size_t)l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
+                                    w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim));
+                tinyllm_matmul_int4(hb2_tok, w_w3 + (size_t)l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
+                                    w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim);
             } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
                 uint8_t *w_w1 = (uint8_t *)w->w1;
                 uint8_t *w_w3 = (uint8_t *)w->w3;
                 int dim_packed = (dim + 3) / 4;
                 tl_bitnet_rotate(llm, xb_tok, w->had_signs_dim, dim);
-                tl_bitnet_mm(llm, TL_BN_W1, l, hb_tok, w_w1 + l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
-                                         w->ffn_scale + l * (hidden_dim * 2 + dim));
-                tl_bitnet_mm(llm, TL_BN_W3, l, hb2_tok, w_w3 + l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
-                                         w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim);
+                tl_bitnet_mm(llm, TL_BN_W1, l, hb_tok, w_w1 + (size_t)l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
+                                         w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim));
+                tl_bitnet_mm(llm, TL_BN_W3, l, hb2_tok, w_w3 + (size_t)l * hidden_dim * dim_packed, xb_tok, dim, hidden_dim,
+                                         w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim);
             } else {
                 float *w_w1 = (float *)w->w1;
                 float *w_w3 = (float *)w->w3;
-                matmul(hb_tok, xb_tok, w_w1 + l * dim * hidden_dim, dim, hidden_dim);
-                matmul(hb2_tok, xb_tok, w_w3 + l * dim * hidden_dim, dim, hidden_dim);
+                matmul(hb_tok, xb_tok, w_w1 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
+                matmul(hb2_tok, xb_tok, w_w3 + (size_t)l * dim * hidden_dim, dim, hidden_dim);
             }
 
             // SwiGLU activation
@@ -1411,24 +1440,24 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
             // Down Projection
             if (p->qtype == TINYLLM_QTYPE_INT8) {
                 const int8_t *w_w2 = (const int8_t *)w->w2;
-                tinyllm_matmul_int8_rowscale(xb_tok, w_w2 + l * dim * hidden_dim, hb_tok, hidden_dim, dim,
-                                             w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim * 2);
+                tinyllm_matmul_int8_rowscale(xb_tok, w_w2 + (size_t)l * dim * hidden_dim, hb_tok, hidden_dim, dim,
+                                             w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim * 2);
             } else if (p->qtype == TINYLLM_QTYPE_INT4) {
                 uint8_t *w_w2 = (uint8_t *)w->w2;
                 int hidden_dim_packed = (hidden_dim + 1) / 2;
-                tinyllm_matmul_int4(xb_tok, w_w2 + l * dim * hidden_dim_packed, hb_tok, hidden_dim, dim,
-                                    w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim * 2);
+                tinyllm_matmul_int4(xb_tok, w_w2 + (size_t)l * dim * hidden_dim_packed, hb_tok, hidden_dim, dim,
+                                    w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim * 2);
             } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
-                float *sub_w = w->rms_sub_ffn_weight ? (w->rms_sub_ffn_weight + l * hidden_dim) : NULL;
+                float *sub_w = w->rms_sub_ffn_weight ? (w->rms_sub_ffn_weight + (size_t)l * hidden_dim) : NULL;
                 rmsnorm(hb_tok, hb_tok, sub_w, hidden_dim, 1e-5f);
                 uint8_t *w_w2 = (uint8_t *)w->w2;
                 int hidden_dim_packed = (hidden_dim + 3) / 4;
                 tl_bitnet_rotate(llm, hb_tok, w->had_signs_hidden, hidden_dim);
-                tl_bitnet_mm(llm, TL_BN_W2, l, xb_tok, w_w2 + l * dim * hidden_dim_packed, hb_tok, hidden_dim, dim,
-                                         w->ffn_scale + l * (hidden_dim * 2 + dim) + hidden_dim * 2);
+                tl_bitnet_mm(llm, TL_BN_W2, l, xb_tok, w_w2 + (size_t)l * dim * hidden_dim_packed, hb_tok, hidden_dim, dim,
+                                         w->ffn_scale + (size_t)l * (hidden_dim * 2 + dim) + hidden_dim * 2);
             } else {
                 float *w_w2 = (float *)w->w2;
-                matmul(xb_tok, hb_tok, w_w2 + l * hidden_dim * dim, hidden_dim, dim);
+                matmul(xb_tok, hb_tok, w_w2 + (size_t)l * hidden_dim * dim, hidden_dim, dim);
             }
 
             // Residual addition
@@ -1501,13 +1530,13 @@ float *tinyllm_forward_batch_embeddings(tinyllm_t *llm, const float *embeddings,
 
 float *tinyllm_forward(tinyllm_t *llm, tinyllm_token_t token, int pos)
 {
-    tinyllm_embed_lookup(llm, token);
+    if (!tinyllm_embed_lookup(llm, token)) return NULL;
     return tinyllm_forward_embedding_ex(llm, llm->state.x, pos, true);
 }
 
 float *tinyllm_forward_no_logits(tinyllm_t *llm, tinyllm_token_t token, int pos)
 {
-    tinyllm_embed_lookup(llm, token);
+    if (!tinyllm_embed_lookup(llm, token)) return NULL;
     return tinyllm_forward_embedding_ex(llm, llm->state.x, pos, false);
 }
 
@@ -2258,8 +2287,8 @@ typedef struct {
 } tinyllm_file_header_t;
 
 // Forward declaration
-static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_ptr,
-                                             float *scales_ptr, size_t weights_size);
+static bool tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_ptr, float *scales_ptr,
+                                             size_t weights_size, size_t scales_size);
 
 int tinyllm_save_quantized_model(const tinyllm_t *llm, const char *filename)
 {
@@ -2475,11 +2504,12 @@ int tinyllm_load_quantized_model(tinyllm_t *llm, const char *filename, void *qua
 
     // Set up all pointers
     tinyllm_config_t *p = &llm->config;
+    if (!tinyllm_config_plausible(p)) return -1;
 
     // RMS weights pointers
     llm->weights.rms_att_weight = rms_ptr;
-    llm->weights.rms_ffn_weight = rms_ptr + p->n_layers * p->dim;
-    llm->weights.rms_final_weight = llm->weights.rms_ffn_weight + p->n_layers * p->dim;
+    llm->weights.rms_ffn_weight = rms_ptr + (size_t)p->n_layers * p->dim;
+    llm->weights.rms_final_weight = llm->weights.rms_ffn_weight + (size_t)p->n_layers * p->dim;
 
     int q_dim = p->n_heads * ((p->head_dim > 0) ? p->head_dim : (p->dim / p->n_heads));
     size_t standard_rms_count = (size_t)p->n_layers * p->dim * 2 + p->dim;
@@ -2494,7 +2524,13 @@ int tinyllm_load_quantized_model(tinyllm_t *llm, const char *filename, void *qua
     }
 
     // Quantized weights pointers
-    tinyllm_setup_quantized_pointers(llm, ptr, scales_ptr, weights_size);
+    if (rms_weights_size < standard_rms_count * sizeof(float) ||
+        !tinyllm_setup_quantized_pointers(llm, ptr, scales_ptr, weights_size, scales_size)) {
+        fprintf(stderr, "[EIF TinyLLM Error] %s holds less data than its configuration needs, or is not quantized\n",
+                filename);
+        memset(&llm->weights, 0, sizeof(llm->weights));
+        return -1;
+    }
 
     fprintf(stderr, "Model loaded from %s\n", filename);
     const char *qstr = "FP32";
@@ -2507,8 +2543,9 @@ int tinyllm_load_quantized_model(tinyllm_t *llm, const char *filename, void *qua
     return 0;
 }
 
-static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_ptr,
-                                             float *scales_ptr, size_t weights_size)
+/* Returns false when the file holds fewer weights or scales than the configuration needs. */
+static bool tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_ptr, float *scales_ptr,
+                                             size_t weights_size, size_t scales_size)
 {
     tinyllm_config_t *p = &llm->config;
     int dim = p->dim;
@@ -2519,6 +2556,9 @@ static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_pt
     int attn_scales_per_layer = (p->head_dim > 0 && p->head_dim != dim / p->n_heads) ?
                                 (q_dim + kv_dim * 2 + dim) :
                                 (dim * 4 + kv_dim * 2);
+    const size_t attn_scales = (size_t)p->n_layers * attn_scales_per_layer;
+    const size_t ffn_scales = (size_t)p->n_layers * (hidden_dim * 2 + dim);
+    size_t weights_used = 0, scales_used = 0; /* bytes, floats */
 
     if (p->qtype == TINYLLM_QTYPE_INT8) {
         uint8_t *ptr = weights_ptr;
@@ -2553,14 +2593,17 @@ static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_pt
         if (weights_size >= consumed + lm_head_size) {
             llm->weights.wcls = ptr;
             ptr += lm_head_size;
-            llm->weights.wcls_scale = scales_ptr + p->vocab_size + p->n_layers * attn_scales_per_layer + p->n_layers * (hidden_dim * 2 + dim);
+            llm->weights.wcls_scale = scales_ptr + p->vocab_size + attn_scales + ffn_scales;
+            scales_used = (size_t)p->vocab_size;
         } else {
             llm->weights.wcls = llm->weights.token_embedding;
             llm->weights.wcls_scale = llm->weights.token_embedding_scale;
         }
 
         llm->weights.attn_scale = scales_ptr + p->vocab_size;
-        llm->weights.ffn_scale = llm->weights.attn_scale + p->n_layers * attn_scales_per_layer;
+        llm->weights.ffn_scale = llm->weights.attn_scale + attn_scales;
+        weights_used = (size_t)(ptr - weights_ptr);
+        scales_used += (size_t)p->vocab_size + attn_scales + ffn_scales;
     } else if (p->qtype == TINYLLM_QTYPE_INT4) {
         uint8_t *ptr = weights_ptr;
         int dim_packed = (dim + 1) / 2;
@@ -2597,14 +2640,17 @@ static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_pt
         if (weights_size >= consumed + lm_head_size) {
             llm->weights.wcls = ptr;
             ptr += lm_head_size;
-            llm->weights.wcls_scale = scales_ptr + p->vocab_size + p->n_layers * attn_scales_per_layer + p->n_layers * (hidden_dim * 2 + dim);
+            llm->weights.wcls_scale = scales_ptr + p->vocab_size + attn_scales + ffn_scales;
+            scales_used = (size_t)p->vocab_size;
         } else {
             llm->weights.wcls = llm->weights.token_embedding;
             llm->weights.wcls_scale = llm->weights.token_embedding_scale;
         }
 
         llm->weights.attn_scale = scales_ptr + p->vocab_size;
-        llm->weights.ffn_scale = llm->weights.attn_scale + p->n_layers * attn_scales_per_layer;
+        llm->weights.ffn_scale = llm->weights.attn_scale + attn_scales;
+        weights_used = (size_t)(ptr - weights_ptr);
+        scales_used += (size_t)p->vocab_size + attn_scales + ffn_scales;
     } else if (p->qtype == TINYLLM_QTYPE_BITNET_158) {
         uint8_t *ptr = weights_ptr;
         int dim_packed = (dim + 3) / 4;
@@ -2644,8 +2690,10 @@ static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_pt
         // 4. Scales layout
         llm->weights.token_embedding_scale = scales_ptr;
         llm->weights.attn_scale = scales_ptr + p->vocab_size;
-        llm->weights.ffn_scale = llm->weights.attn_scale + p->n_layers * attn_scales_per_layer;
-        llm->weights.wcls_scale = llm->weights.ffn_scale + p->n_layers * (hidden_dim * 2 + dim);
+        llm->weights.ffn_scale = llm->weights.attn_scale + attn_scales;
+        llm->weights.wcls_scale = llm->weights.ffn_scale + ffn_scales;
+        weights_used = (size_t)(ptr - weights_ptr);
+        scales_used = (size_t)p->vocab_size * 2 + attn_scales + ffn_scales;
 
         for (int m = 0; m < TL_BN_COUNT; m++) llm->weights.bitnet_gscale[m] = NULL;
         llm->weights.had_signs_dim = llm->weights.had_signs_q = llm->weights.had_signs_hidden = NULL;
@@ -2671,10 +2719,15 @@ static void tinyllm_setup_quantized_pointers(tinyllm_t *llm, uint8_t *weights_pt
                 llm->weights.had_signs_q = sp;
                 sp += q_dim;
                 llm->weights.had_signs_hidden = sp;
+                sp += hidden_dim;
             }
+            scales_used = (size_t)(sp - scales_ptr);
             if (p->bitnet_group <= 0) p->bitnet_group = 1 << 30; /* route through the scale arrays (g = in_dim) */
         }
+    } else {
+        return false; /* no layout for unquantized weights */
     }
+    return weights_used <= weights_size && scales_used <= scales_size / sizeof(float);
 }
 
 // =============================================================================
@@ -2728,47 +2781,43 @@ int tinyllm_load_tokenizer(tinyllm_t *llm, const char *tokenizer_path)
         return -1;
     }
 
-    llm->tokenizer.vocab = (char **)malloc(vocab_size * sizeof(char *));
-    llm->tokenizer.vocab_scores = (float *)malloc(vocab_size * sizeof(float));
-    if (!llm->tokenizer.vocab || !llm->tokenizer.vocab_scores) {
-        fclose(f);
-        return -1;
-    }
+    /* calloc: after a failure half way, only the entries read so far may be freed */
+    llm->tokenizer.vocab = (char **)calloc((size_t)vocab_size, sizeof(char *));
+    llm->tokenizer.vocab_scores = (float *)calloc((size_t)vocab_size, sizeof(float));
+    if (!llm->tokenizer.vocab || !llm->tokenizer.vocab_scores)
+        goto fail;
     llm->tokenizer.vocab_size = vocab_size;
     llm->tokenizer.bos_token = 1;
     llm->tokenizer.eos_token = 2;
 
     for (int i = 0; i < vocab_size; i++) {
-        if (fread(&llm->tokenizer.vocab_scores[i], sizeof(float), 1, f) != 1) {
-            fclose(f);
-            return -1;
-        }
+        if (fread(&llm->tokenizer.vocab_scores[i], sizeof(float), 1, f) != 1)
+            goto fail;
         int len = 0;
-        if (fread(&len, sizeof(int), 1, f) != 1 || len < 0 || len > 2048) {
-            fclose(f);
-            return -1;
-        }
+        if (fread(&len, sizeof(int), 1, f) != 1 || len < 0 || len > 2048)
+            goto fail;
         llm->tokenizer.vocab[i] = (char *)malloc(len + 1);
-        if (!llm->tokenizer.vocab[i]) {
-            fclose(f);
-            return -1;
-        }
-        if (fread(llm->tokenizer.vocab[i], 1, len, f) != (size_t)len) {
-            fclose(f);
-            return -1;
-        }
+        if (!llm->tokenizer.vocab[i])
+            goto fail;
+        if (fread(llm->tokenizer.vocab[i], 1, len, f) != (size_t)len)
+            goto fail;
         llm->tokenizer.vocab[i][len] = '\0';
     }
 
     fclose(f);
     return 0;
+
+fail:
+    fclose(f);
+    tinyllm_free_tokenizer(llm);
+    return -1;
 }
 
 void tinyllm_free_tokenizer(tinyllm_t *llm)
 {
-    if (!llm || !llm->tokenizer.vocab)
+    if (!llm)
         return;
-    for (int i = 0; i < llm->tokenizer.vocab_size; i++) {
+    for (int i = 0; llm->tokenizer.vocab && i < llm->tokenizer.vocab_size; i++) {
         if (llm->tokenizer.vocab[i]) {
             free(llm->tokenizer.vocab[i]);
             llm->tokenizer.vocab[i] = NULL;
@@ -2791,141 +2840,54 @@ int tinyllm_read_gguf_config(const char *filename, tinyllm_config_t *cfg,
     if (!filename || !cfg) return -1;
     memset(cfg, 0, sizeof(*cfg));
 
-    FILE *f = fopen(filename, "rb");
-    if (!f) return -1;
-
-    uint32_t magic = 0, ver = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (fread(&magic, 4, 1, f) != 1 || fread(&ver, 4, 1, f) != 1 ||
-        fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) {
-        fclose(f);
-        return -2;
-    }
-    if (magic != GGUF_MAGIC) {
-        fclose(f);
-        return -3;
-    }
+    gguf_file_t gf;
+    int rc = gguf_file_open(&gf, filename);
+    if (rc != 0) return rc;
+    const uint64_t n_tensors = gf.n_tensors;
 
     char arch[64] = "llama";
-    for (uint64_t i = 0; i < n_kv; i++) {
-        uint64_t klen = 0;
-        if (fread(&klen, 8, 1, f) != 1 || klen > 1024) break;
-        char key[256];
-        size_t to_read = klen < sizeof(key) - 1 ? klen : sizeof(key) - 1;
-        if (fread(key, 1, to_read, f) != to_read) break;
-        key[to_read] = '\0';
-        if (klen > to_read) fseek(f, (long)(klen - to_read), SEEK_CUR);
+    bool damaged = false;
+    for (uint64_t i = 0; i < gf.n_kv; i++) {
+        gguf_kv_t kv;
+        if (gguf_file_next_kv(&gf, &kv) != 0) { damaged = true; break; }
 
-        uint32_t vtype = 0;
-        if (fread(&vtype, 4, 1, f) != 1) break;
-
-        if (strcmp(key, "general.architecture") == 0 && vtype == 8) {
-            uint64_t slen = 0;
-            if (fread(&slen, 8, 1, f) != 1) break;
-            size_t sread = slen < sizeof(arch) - 1 ? slen : sizeof(arch) - 1;
-            if (fread(arch, 1, sread, f) != sread) break;
-            arch[sread] = '\0';
-            if (slen > sread) fseek(f, (long)(slen - sread), SEEK_CUR);
-            if (out_arch && max_arch > 0) {
-                snprintf(out_arch, max_arch, "%s", arch);
-            }
+        if (strcmp(kv.key, "general.architecture") == 0 && kv.type == 8) {
+            const uint8_t *v = kv.value;
+            gguf_read_str(&v, arch, sizeof(arch));
+            if (out_arch && max_arch > 0) snprintf(out_arch, max_arch, "%s", arch);
             continue;
         }
 
-        char k_dim[128], k_inter[128], k_layers[128], k_heads[128], k_kv_heads[128];
-        char k_seq[128], k_rope[128], k_head_dim[128];
-        snprintf(k_dim, sizeof(k_dim), "%s.embedding_length", arch);
-        snprintf(k_inter, sizeof(k_inter), "%s.feed_forward_length", arch);
-        snprintf(k_layers, sizeof(k_layers), "%s.block_count", arch);
-        snprintf(k_heads, sizeof(k_heads), "%s.attention.head_count", arch);
-        snprintf(k_kv_heads, sizeof(k_kv_heads), "%s.attention.head_count_kv", arch);
-        snprintf(k_seq, sizeof(k_seq), "%s.context_length", arch);
-        snprintf(k_rope, sizeof(k_rope), "%s.rope.freq_base", arch);
-        snprintf(k_head_dim, sizeof(k_head_dim), "%s.attention.key_length", arch);
-
-        if (strcmp(key, k_dim) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->dim = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->dim = (int)v64; }
-            continue;
-        } else if (strcmp(key, k_inter) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->hidden_dim = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->hidden_dim = (int)v64; }
-            continue;
-        } else if (strcmp(key, k_layers) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->n_layers = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->n_layers = (int)v64; }
-            continue;
-        } else if (strcmp(key, k_heads) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->n_heads = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->n_heads = (int)v64; }
-            continue;
-        } else if (strcmp(key, k_kv_heads) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->n_kv_heads = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->n_kv_heads = (int)v64; }
-            continue;
-        } else if (strcmp(key, k_seq) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->seq_len = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->seq_len = (int)v64; }
-            continue;
-        } else if (strcmp(key, k_rope) == 0 || strstr(key, "rope.freq_base") != NULL || strstr(key, "rope_freq_base") != NULL) {
-            if (vtype == 6) { if (fread(&cfg->rope_theta, 4, 1, f) != 1) cfg->rope_theta = 0.0f; }
-            else if (vtype == 12) { double d = 0; if (fread(&d, 8, 1, f) == 1) cfg->rope_theta = (float)d; }
-            else if (vtype == 4 || vtype == 5) { uint32_t v = 0; if (fread(&v, 4, 1, f) == 1) cfg->rope_theta = (float)v; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v = 0; if (fread(&v, 8, 1, f) == 1) cfg->rope_theta = (float)v; }
-            continue;
-        } else if (strcmp(key, k_head_dim) == 0) {
-            uint32_t val = 0;
-            if (vtype == 4 || vtype == 5) { if (fread(&val, 4, 1, f) == 1) cfg->head_dim = (int)val; }
-            else if (vtype == 10 || vtype == 11) { uint64_t v64 = 0; if (fread(&v64, 8, 1, f) == 1) cfg->head_dim = (int)v64; }
-            continue;
-        } else if (strcmp(key, "tokenizer.ggml.tokens") == 0 && vtype == 9) {
-            uint32_t atype = 0;
-            uint64_t count = 0;
-            if (fread(&atype, 4, 1, f) == 1 && fread(&count, 8, 1, f) == 1) {
-                cfg->vocab_size = (int)count;
-                if (atype == 8) {
-                    for (uint64_t t = 0; t < count; t++) {
-                        uint64_t sl = 0;
-                        if (fread(&sl, 8, 1, f) != 1) break;
-                        fseek(f, (long)sl, SEEK_CUR);
-                    }
-                }
-            }
-            continue;
+        const struct { const char *suffix; int *field; } sizes[] = {
+            {".embedding_length", &cfg->dim}, {".feed_forward_length", &cfg->hidden_dim},
+            {".block_count", &cfg->n_layers}, {".attention.head_count", &cfg->n_heads},
+            {".attention.head_count_kv", &cfg->n_kv_heads}, {".context_length", &cfg->seq_len},
+            {".attention.key_length", &cfg->head_dim} };
+        const size_t alen = strlen(arch);
+        bool known = false;
+        for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]) && !known; s++) {
+            if (strncmp(kv.key, arch, alen) != 0 || strcmp(kv.key + alen, sizes[s].suffix) != 0) continue;
+            gguf_kv_int(&kv, sizes[s].field);
+            known = true;
         }
-
-        /* Skip other metadata */
-        if (vtype == 0 || vtype == 1 || vtype == 7) fseek(f, 1, SEEK_CUR);
-        else if (vtype == 2 || vtype == 3) fseek(f, 2, SEEK_CUR);
-        else if (vtype == 4 || vtype == 5 || vtype == 6) fseek(f, 4, SEEK_CUR);
-        else if (vtype == 8) {
-            uint64_t sl = 0;
-            if (fread(&sl, 8, 1, f) != 1) break;
-            fseek(f, (long)sl, SEEK_CUR);
-        } else if (vtype >= 10 && vtype <= 12) fseek(f, 8, SEEK_CUR);
-        else if (vtype == 9) {
-            uint32_t atype = 0;
-            uint64_t acount = 0;
-            if (fread(&atype, 4, 1, f) != 1 || fread(&acount, 8, 1, f) != 1) break;
-            if (atype == 8) {
-                for (uint64_t k = 0; k < acount; k++) {
-                    uint64_t sl = 0;
-                    if (fread(&sl, 8, 1, f) != 1) break;
-                    fseek(f, (long)sl, SEEK_CUR);
-                }
-            } else if (atype == 0 || atype == 1 || atype == 7) fseek(f, (long)acount, SEEK_CUR);
-            else if (atype == 2 || atype == 3) fseek(f, (long)(acount * 2), SEEK_CUR);
-            else if (atype == 4 || atype == 5 || atype == 6) fseek(f, (long)(acount * 4), SEEK_CUR);
-            else if (atype >= 10 && atype <= 12) fseek(f, (long)(acount * 8), SEEK_CUR);
+        if (known) continue;
+        if (strstr(kv.key, "rope.freq_base") != NULL || strstr(kv.key, "rope_freq_base") != NULL) {
+            const uint8_t *v = kv.value;
+            if (kv.type == 6) memcpy(&cfg->rope_theta, v, 4);
+            else if (kv.type == 12) { double d; memcpy(&d, v, 8); cfg->rope_theta = (float)d; }
+            else if (kv.type == 4 || kv.type == 5) cfg->rope_theta = (float)gguf_read_u32(&v);
+            else if (kv.type == 10 || kv.type == 11) cfg->rope_theta = (float)gguf_read_u64(&v);
+        } else if (strcmp(kv.key, "tokenizer.ggml.tokens") == 0 && kv.type == 9) {
+            const uint8_t *v = kv.value + 4;
+            uint64_t count = gguf_read_u64(&v);
+            cfg->vocab_size = count > INT32_MAX ? INT32_MAX : (int)count;
         }
     }
-    fclose(f);
+    gguf_file_close(&gf);
+    if (damaged) {
+        fprintf(stderr, "[EIF TinyLLM Error] %s is damaged or incomplete, download it again\n", filename);
+        return -2;
+    }
 
     if (cfg->n_kv_heads == 0) cfg->n_kv_heads = cfg->n_heads;
     if (cfg->head_dim == 0 && cfg->n_heads > 0) cfg->head_dim = cfg->dim / cfg->n_heads;
@@ -2944,16 +2906,14 @@ int tinyllm_read_gguf_config(const char *filename, tinyllm_config_t *cfg,
         cfg->qtype = TINYLLM_QTYPE_INT8;
     }
 
-    /* Sizes far beyond any model come from a damaged file and would overflow the buffer arithmetic. */
-    if (cfg->dim > (1 << 17) || cfg->hidden_dim < 0 || cfg->hidden_dim > (1 << 20) || cfg->n_layers > 1024 ||
-        cfg->n_heads > 4096 || cfg->n_kv_heads < 0 || cfg->n_kv_heads > cfg->n_heads || cfg->head_dim < 0 ||
-        cfg->head_dim > (1 << 14) || cfg->vocab_size < 0 || cfg->vocab_size > (1 << 25)) {
-        fprintf(stderr, "[EIF TinyLLM Error] Implausible model configuration in %s\n", filename);
-        return -4;
-    }
     if (n_tensors == 0 || cfg->dim <= 0 || cfg->n_layers <= 0 || cfg->n_heads <= 0) {
         fprintf(stderr, "[EIF TinyLLM Error] Incomplete model architecture or vocab-only GGUF (tensors=%lu, dim=%d, layers=%d, heads=%d)\n",
                 (unsigned long)n_tensors, cfg->dim, cfg->n_layers, cfg->n_heads);
+        return -4;
+    }
+    /* Sizes far beyond any model come from a damaged file and would overflow the buffer arithmetic. */
+    if (!tinyllm_config_plausible(cfg)) {
+        fprintf(stderr, "[EIF TinyLLM Error] Implausible model configuration in %s\n", filename);
         return -4;
     }
 
@@ -2964,98 +2924,44 @@ int tinyllm_load_gguf_tokenizer(const char *filename, eif_bpe_tokenizer_t *tok)
 {
     if (!filename || !tok) return -1;
 
-    FILE *f = fopen(filename, "rb");
-    if (!f) return -1;
+    gguf_file_t gf;
+    int rc = gguf_file_open(&gf, filename);
+    if (rc != 0) return rc;
 
-    uint32_t magic = 0, ver = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (fread(&magic, 4, 1, f) != 1 || fread(&ver, 4, 1, f) != 1 ||
-        fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) {
-        fclose(f);
-        return -2;
-    }
-    if (magic != GGUF_MAGIC) {
-        fclose(f);
-        return -3;
-    }
-
-    /* Lengths in the file are checked against its size before anything is allocated or read. */
-    struct stat st_tok;
-    uint64_t file_sz = (fstat(fileno(f), &st_tok) == 0 && st_tok.st_size > 0) ? (uint64_t)st_tok.st_size : 0;
     int bos_id = -1, eos_id = -1;
     char **tokens = NULL;
     int vocab_size = 0;
     bool damaged = false;
 
-    for (uint64_t i = 0; i < n_kv; i++) {
-        uint64_t klen = 0;
-        if (fread(&klen, 8, 1, f) != 1 || klen > 1024) break;
-        char key[256];
-        size_t to_read = klen < sizeof(key) - 1 ? klen : sizeof(key) - 1;
-        if (fread(key, 1, to_read, f) != to_read) break;
-        key[to_read] = '\0';
-        if (klen > to_read) fseek(f, (long)(klen - to_read), SEEK_CUR);
+    for (uint64_t i = 0; i < gf.n_kv && !damaged; i++) {
+        gguf_kv_t kv;
+        if (gguf_file_next_kv(&gf, &kv) != 0) { damaged = true; break; }
 
-        uint32_t vtype = 0;
-        if (fread(&vtype, 4, 1, f) != 1) break;
-
-        if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0) {
-            uint32_t val = 0;
-            if (fread(&val, 4, 1, f) == 1) bos_id = (int)val;
-            continue;
-        } else if (strcmp(key, "tokenizer.ggml.eos_token_id") == 0) {
-            uint32_t val = 0;
-            if (fread(&val, 4, 1, f) == 1) eos_id = (int)val;
-            continue;
-        } else if (strcmp(key, "tokenizer.ggml.tokens") == 0 && vtype == 9) {
-            uint32_t atype = 0;
-            uint64_t count = 0;
-            if (fread(&atype, 4, 1, f) == 1 && fread(&count, 8, 1, f) == 1 && atype == 8) {
-                if (tokens || count == 0 || count > INT32_MAX || count > file_sz / 8) { damaged = true; break; }
-                vocab_size = (int)count;
-                tokens = (char **)calloc((size_t)count, sizeof(char *));
-                if (!tokens) break;
-                for (uint64_t t = 0; t < count; t++) {
-                    uint64_t slen = 0;
-                    if (fread(&slen, 8, 1, f) != 1 || slen > file_sz ||
-                        !(tokens[t] = (char *)malloc((size_t)slen + 1)) ||
-                        fread(tokens[t], 1, (size_t)slen, f) != slen) {
-                        damaged = true;
-                        break;
-                    }
-                    tokens[t][slen] = '\0';
-                }
-                if (damaged) break;
+        if (strcmp(kv.key, "tokenizer.ggml.bos_token_id") == 0) {
+            gguf_kv_int(&kv, &bos_id);
+        } else if (strcmp(kv.key, "tokenizer.ggml.eos_token_id") == 0) {
+            gguf_kv_int(&kv, &eos_id);
+        } else if (strcmp(kv.key, "tokenizer.ggml.tokens") == 0 && kv.type == 9) {
+            const uint8_t *v = kv.value;
+            uint32_t atype = gguf_read_u32(&v);
+            uint64_t count = gguf_read_u64(&v);
+            if (atype != 8) continue;
+            if (tokens || count == 0 || count > INT32_MAX) { damaged = true; break; }
+            vocab_size = (int)count;
+            tokens = (char **)calloc((size_t)count, sizeof(char *));
+            if (!tokens) break;
+            for (uint64_t t = 0; t < count; t++) {
+                /* gguf_file_next_kv has checked that every string of the array lies inside the file */
+                uint64_t slen = gguf_read_u64(&v);
+                tokens[t] = (char *)malloc((size_t)slen + 1);
+                if (!tokens[t]) { damaged = true; break; }
+                memcpy(tokens[t], v, (size_t)slen);
+                tokens[t][slen] = '\0';
+                v += slen;
             }
-            continue;
-        }
-
-        /* Skip other metadata */
-        if (vtype == 0 || vtype == 1 || vtype == 7) fseek(f, 1, SEEK_CUR);
-        else if (vtype == 2 || vtype == 3) fseek(f, 2, SEEK_CUR);
-        else if (vtype == 4 || vtype == 5 || vtype == 6) fseek(f, 4, SEEK_CUR);
-        else if (vtype == 8) {
-            uint64_t sl = 0;
-            if (fread(&sl, 8, 1, f) != 1) break;
-            fseek(f, (long)sl, SEEK_CUR);
-        } else if (vtype >= 10 && vtype <= 12) fseek(f, 8, SEEK_CUR);
-        else if (vtype == 9) {
-            uint32_t atype = 0;
-            uint64_t acount = 0;
-            if (fread(&atype, 4, 1, f) != 1 || fread(&acount, 8, 1, f) != 1) break;
-            if (atype == 8) {
-                for (uint64_t k = 0; k < acount; k++) {
-                    uint64_t sl = 0;
-                    if (fread(&sl, 8, 1, f) != 1) break;
-                    fseek(f, (long)sl, SEEK_CUR);
-                }
-            } else if (atype == 0 || atype == 1 || atype == 7) fseek(f, (long)acount, SEEK_CUR);
-            else if (atype == 2 || atype == 3) fseek(f, (long)(acount * 2), SEEK_CUR);
-            else if (atype == 4 || atype == 5 || atype == 6) fseek(f, (long)(acount * 4), SEEK_CUR);
-            else if (atype >= 10 && atype <= 12) fseek(f, (long)(acount * 8), SEEK_CUR);
         }
     }
-    fclose(f);
+    gguf_file_close(&gf);
 
     if (damaged && tokens) {
         for (int i = 0; i < vocab_size; i++) free(tokens[i]);
@@ -3065,7 +2971,10 @@ int tinyllm_load_gguf_tokenizer(const char *filename, eif_bpe_tokenizer_t *tok)
     if (!tokens || vocab_size <= 0) return -4;
 
     eif_status_t st = eif_bpe_tokenizer_init_from_vocab(tok, tokens, NULL, vocab_size, bos_id, eos_id);
-    return (st == EIF_STATUS_OK) ? 0 : -5;
+    if (st == EIF_STATUS_OK) return 0;
+    for (int i = 0; i < vocab_size; i++) free(tokens[i]);
+    free(tokens);
+    return -5;
 }
 
 static void load_rmsnorm(float *dest, const void *src, uint32_t type, int count)
@@ -3793,7 +3702,11 @@ int tinyllm_load_gguf(tinyllm_t *llm, const char *filename, void *quant_buffer, 
         llm->weights.bv = NULL;
     }
 
-    tinyllm_setup_quantized_pointers(llm, weights_ptr, scales_ptr, weights_size);
+    if (!tinyllm_setup_quantized_pointers(llm, weights_ptr, scales_ptr, weights_size, scales_size)) {
+        free(tdescs);
+        munmap((void *)addr, file_sz);
+        return -6;
+    }
 
     /* Load RMSNorm weights */
     for (int l = 0; l < cp->n_layers; l++) {

@@ -312,6 +312,13 @@ int qwen35_gguf_build_image(const uint8_t *file, size_t file_size, void **out_im
     size_t hdr_len = (size_t)(r.p - file);
     tmap_t tm = {td, (int)n_tensors, file + ((hdr_len + alignment - 1) / alignment) * alignment, file_size, file};
 
+    const double dims[] = {v_block, v_dim, v_ff, v_heads, v_kv, v_keylen, s_conv, s_state, s_group, s_rank, s_inner, v_interval};
+    for (size_t i = 0; i < sizeof dims / sizeof dims[0]; i++)
+        if (!(dims[i] >= 0 && dims[i] <= 1 << 18)) { /* the products below must fit in an int */
+            fprintf(stderr, "qwen35 gguf: implausible model dimensions\n");
+            free(td);
+            return -4;
+        }
     int dim = (int)v_dim, hidden = (int)v_ff, L = (int)v_block, nh = (int)v_heads, nkv = (int)v_kv, hd = (int)v_keylen;
     int ck = (int)s_conv, kd = (int)s_state, nk = (int)s_group, nv = (int)s_rank, interval = (int)v_interval;
     int vd = nv > 0 ? (int)s_inner / nv : 0;
@@ -321,8 +328,9 @@ int qwen35_gguf_build_image(const uint8_t *file, size_t file_size, void **out_im
     if (fabs(v_eps - 1e-6) > 1e-8) { fprintf(stderr, "qwen35 gguf: the runtime hard-codes rms eps 1e-6 (got %g)\n", v_eps); err = 1; }
     if (find_t(&tm, "output.weight")) { fprintf(stderr, "qwen35 gguf: untied output.weight is not supported\n"); err = 1; }
     if (dim <= 0 || hidden <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || ck <= 0 || kd <= 0 || vd <= 0 || interval <= 0) err = 1;
+    if (nh > 1024 || hd > 1 << 16 || nkv > nh || nv > 64 || kd > 1 << 12) err = 1; /* limits of qwen35_load() */
     const gguf_tensor_desc_t *te = err ? NULL : find_t(&tm, "token_embd.weight");
-    if (err || !te) { free(td); return -4; }
+    if (err || !te || te->ne[1] == 0 || te->ne[1] > 1 << 24) { free(td); return -4; }
     int vocab = (int)te->ne[1];
 
     uint8_t layer_full[24];

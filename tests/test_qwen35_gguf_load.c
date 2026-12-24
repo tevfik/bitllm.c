@@ -38,6 +38,52 @@ static int fails;
 
 static float row_absmax(const float *d, int cols) { float m = 1e-8f; for (int i = 0; i < cols; i++) m = fmaxf(m, fabsf(d[i])); return m; }
 
+/* rc of loading the first n bytes of img as an .eifm file */
+static int load_image(const uint8_t *img, size_t n, void *state, size_t state_sz)
+{
+    const char *path = "test_qwen35_gguf_load.eifm";
+    FILE *f = fopen(path, "wb");
+    if (!f) return 99;
+    fwrite(img, 1, n, f);
+    fclose(f);
+    qwen35_t d;
+    int rc = qwen35_load(&d, path, state, state_sz);
+    if (rc == 0) qwen35_free(&d);
+    remove(path);
+    return rc;
+}
+
+/* The image made from the GGUF is an .eifm file: valid as it is, refused when a part of it lies. */
+static void damaged_images(const qwen35_t *m, void *state, size_t state_sz)
+{
+    const size_t n = m->file_size;
+    uint8_t *img = malloc(n);
+    memcpy(img, m->file_data, n);
+    CHECK(load_image(img, n, state, state_sz) == 0, "the unchanged image loads");
+
+    qwen35_file_header_t *h = (qwen35_file_header_t *)img;
+    qwen35_config_t *c = (qwen35_config_t *)(img + h->config_offset);
+    CHECK(load_image(img, 10, state, state_sz) != 0, "shorter than the header");
+    CHECK(load_image(img, h->config_offset + 20, state, state_sz) != 0, "ends in the configuration");
+    CHECK(load_image(img, h->weights_offset + 100, state, state_sz) != 0, "ends in the weights");
+    CHECK(load_image(img, h->scales_offset + 8, state, state_sz) != 0, "ends in the scales");
+    CHECK(load_image(img, h->norms_offset + 8, state, state_sz) != 0, "ends in the norms");
+
+    const struct { int32_t *field, value; } lies[] = {
+        {&c->n_layers, 100000}, {&c->n_layers, -1}, {&c->dim, 1 << 30}, {&c->vocab_size, 1 << 30},
+        {&c->n_kv_heads, 0}, {&c->n_kv_heads, 1000}, {&c->lin_n_v_heads, 1000}, {&c->max_seq_len, 1 << 30},
+        {&c->conv_k_size, 1 << 30}, {&c->quant_lm, 77}, {(int32_t *)&h->config_offset, 0x7ffffff0} };
+    for (size_t i = 0; i < sizeof lies / sizeof lies[0]; i++) {
+        int32_t was = *lies[i].field;
+        *lies[i].field = lies[i].value;
+        if (load_image(img, n, state, state_sz) == 0) { printf("FAIL: damaged field %zu accepted\n", i); fails++; }
+        *lies[i].field = was;
+    }
+    memset(img + h->config_offset + 128, 1, L); /* 24 full-attention layers, 6 have room */
+    CHECK(load_image(img, n, state, state_sz) != 0, "layer types against the layer counts");
+    free(img);
+}
+
 int main(void)
 {
     const char *path = "test_qwen35_gguf_load.gguf";
@@ -133,6 +179,13 @@ int main(void)
     CHECK(fabsf(W->embed_s[3] - row_absmax(T[0].d + 3 * DIM, DIM) / 127.0f) < 1e-7f, "embedding row scale");
     CHECK(W->rms_final[5] == T[1].d[5], "final norm copied as is");
 
+    CHECK(qwen35_forward(&m, VOC - 1, 0) != NULL, "a known token");
+    CHECK(qwen35_forward(&m, VOC, 1) == NULL && qwen35_forward(&m, -1, 1) == NULL, "tokens without an embedding");
+    int32_t bad_prompt[2] = {1, VOC};
+    CHECK(qwen35_prefill(&m, bad_prompt, 2, 1, true) == NULL, "a prompt with an unknown token");
+    qwen35_reset(&m);
+
+    damaged_images(&m, state, state_sz);
     qwen35_free(&m);
     free(state);
     for (int i = 0; i < nT; i++) free(T[i].d);

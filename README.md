@@ -203,33 +203,26 @@ target_link_libraries(your_app PRIVATE bitllm_static)
 #include <bitllm.h>
 #include <stdio.h>
 
-int main(void) {
-    // 1. Initialize tokenizer
-    eif_bpe_tokenizer_t tok;
-    if (eif_bpe_tokenizer_init(&tok, "tokenizer.bin") != EIF_STATUS_OK) {
-        fprintf(stderr, "Failed to load tokenizer\n");
-        return 1;
-    }
+static void on_token(const char *piece, int token_id, void *user_data) {
+    (void)token_id; (void)user_data;
+    fputs(piece, stdout);
+    fflush(stdout);
+}
 
-    // 2. Load model (e.g., Qwen3.5 0.8B BitNet or TinyLLM)
-    eif_tinyllm_model_t model;
-    if (eif_tinyllm_load(&model, "model.eifm") != EIF_STATUS_OK) {
+int main(void) {
+    // 1. Load a model; NULL uses the vocabulary inside the GGUF, NULL/0 lets the library allocate its buffer
+    static eif_llm_t llm;
+    if (eif_llm_load(&llm, "model.gguf", NULL, NULL, 0) != 0) {
         fprintf(stderr, "Failed to load model\n");
         return 1;
     }
 
-    // 3. Encode prompt & generate
-    const char *prompt = "Explain quantum computing in one sentence:";
-    int32_t prompt_tokens[256];
-    int n_tokens = eif_bpe_tokenize(&tok, prompt, prompt_tokens, 256);
-
-    printf("Generating: ");
-    eif_tinyllm_generate(&model, prompt_tokens, n_tokens, 64, stdout);
+    // 2. Generate; NULL uses the default sampling settings
+    eif_llm_generate(&llm, "Explain quantum computing in one sentence:", NULL, on_token, NULL);
     printf("\n");
 
-    // 4. Cleanup
-    eif_tinyllm_free(&model);
-    eif_bpe_tokenizer_free(&tok);
+    // 3. Cleanup
+    eif_llm_free(&llm);
     return 0;
 }
 ```

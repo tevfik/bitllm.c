@@ -36,7 +36,7 @@ typedef struct {
     int n_layers;         /**< Number of transformer encoder layers (e.g. 6) */
     int n_heads;          /**< Number of attention heads (e.g. 12) */
     int max_seq_len;      /**< Maximum sequence context length (e.g. 512) */
-    int vocab_size;       /**< Vocabulary size (e.g. 30522) */
+    int vocab_size;       /**< Rows of the token embedding table (e.g. 30522) */
     int qtype;            /**< 0=FP32, 1=INT8 EIFM separated, 2=INT8 GGUF interleaved */
     bool arch_modern;     /**< ModernBERT: pre-norm, fused GLU FFN, local/global attention with two RoPE bases */
     int swa_pattern;      /**< ModernBERT: every swa_pattern-th layer (starting at 0) is global, the rest are local */

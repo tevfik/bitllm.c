@@ -66,8 +66,14 @@ eif_status_t eif_bpe_tokenizer_load(eif_bpe_tokenizer_t *tok, const char *filena
         return EIF_STATUS_INVALID_ARGUMENT;
     }
 
+    memset(tok, 0, sizeof(*tok));
     FILE *f = fopen(filename, "rb");
     if (!f) {
+        return EIF_STATUS_ERROR;
+    }
+    long file_size = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
+    if (file_size < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
         return EIF_STATUS_ERROR;
     }
 
@@ -82,9 +88,10 @@ eif_status_t eif_bpe_tokenizer_load(eif_bpe_tokenizer_t *tok, const char *filena
     tok->bos_token_id = (vocab_size > 100000) ? 100264 : 1;
     tok->eos_token_id = (vocab_size > 100000) ? 100257 : 2;
 
-    tok->vocab = (char **)malloc(vocab_size * sizeof(char *));
-    tok->scores = (float *)malloc(vocab_size * sizeof(float));
-    tok->sorted_vocab = (eif_bpe_token_index_t *)malloc(vocab_size * sizeof(eif_bpe_token_index_t));
+    /* calloc: after a failure half way, eif_bpe_tokenizer_free() may only see entries that were read, or NULL */
+    tok->vocab = (char **)calloc((size_t)vocab_size, sizeof(char *));
+    tok->scores = (float *)calloc((size_t)vocab_size, sizeof(float));
+    tok->sorted_vocab = (eif_bpe_token_index_t *)calloc((size_t)vocab_size, sizeof(eif_bpe_token_index_t));
 
     if (!tok->vocab || !tok->scores || !tok->sorted_vocab) {
         fclose(f);
@@ -106,13 +113,13 @@ eif_status_t eif_bpe_tokenizer_load(eif_bpe_tokenizer_t *tok, const char *filena
         }
 
         int len = 0;
-        if (fread(&len, sizeof(int), 1, f) != 1 || len < 0) {
+        if (fread(&len, sizeof(int), 1, f) != 1 || len < 0 || len > file_size) {
             fclose(f);
             eif_bpe_tokenizer_free(tok);
             return EIF_STATUS_ERROR;
         }
 
-        tok->vocab[i] = (char *)malloc(len + 1);
+        tok->vocab[i] = (char *)malloc((size_t)len + 1);
         if (!tok->vocab[i]) {
             fclose(f);
             eif_bpe_tokenizer_free(tok);
@@ -133,6 +140,10 @@ eif_status_t eif_bpe_tokenizer_load(eif_bpe_tokenizer_t *tok, const char *filena
 
     fclose(f);
 
+    if (actual_tokens == 0) {
+        eif_bpe_tokenizer_free(tok);
+        return EIF_STATUS_ERROR;
+    }
     tok->vocab_size = actual_tokens;
 
     /* Auto-detect BOS and EOS tokens from vocabulary strings */
@@ -498,52 +509,124 @@ const char *eif_bpe_byte_to_unicode(uint8_t b)
     return g_b2u[b];
 }
 
-static void bpe_merge_range(const eif_bpe_tokenizer_t *tok, int32_t *work, int start, int *n_tokens,
-                            bool skip_special)
+/* A mergeable pair of neighbours; stale once one of the two tokens has changed. */
+typedef struct {
+    float score;
+    int left, right;          /* slots */
+    int32_t left_id, right_id; /* their tokens when the pair was found */
+    int32_t id;               /* merged token */
+} bpe_pair_t;
+
+/* The best score first, the leftmost pair among equal scores. */
+static bool bpe_pair_before(const bpe_pair_t *a, const bpe_pair_t *b)
+{
+    return a->score > b->score || (a->score == b->score && a->left < b->left);
+}
+
+static void bpe_pair_push(bpe_pair_t *heap, int *n, bpe_pair_t p)
+{
+    int i = (*n)++;
+    for (int up; i > 0 && bpe_pair_before(&p, &heap[up = (i - 1) / 2]); i = up) heap[i] = heap[up];
+    heap[i] = p;
+}
+
+static bpe_pair_t bpe_pair_pop(bpe_pair_t *heap, int *n)
+{
+    bpe_pair_t top = heap[0], last = heap[--(*n)];
+    int i = 0;
+    for (int kid; (kid = 2 * i + 1) < *n; i = kid) {
+        if (kid + 1 < *n && bpe_pair_before(&heap[kid + 1], &heap[kid])) kid++;
+        if (!bpe_pair_before(&heap[kid], &last)) break;
+        heap[i] = heap[kid];
+    }
+    heap[i] = last;
+    return top;
+}
+
+/* Fills p when the tokens in slots left and right can be merged. */
+static bool bpe_pair_find(const eif_bpe_tokenizer_t *tok, const int32_t *work, int left, int right,
+                          bool skip_special, bpe_pair_t *p)
 {
     char merge_buf[512];
-    while (1) {
-        float best_score = -1e10f;
-        int best_id = -1;
-        int best_idx = -1;
+    const char *first = tok->vocab[work[left]];
+    const char *second = tok->vocab[work[right]];
 
-        for (int i = start; i < *n_tokens - 1; i++) {
-            const char *first = tok->vocab[work[i]];
-            const char *second = tok->vocab[work[i + 1]];
+    /* Never merge special control tokens */
+    if (skip_special && (first[0] == '<' || second[0] == '<')) return false;
 
-            /* Never merge special control tokens */
-            if (skip_special && (first[0] == '<' || second[0] == '<')) {
-                continue;
-            }
+    size_t len1 = strlen(first);
+    size_t len2 = strlen(second);
+    if (len1 + len2 >= sizeof(merge_buf)) return false;
+    memcpy(merge_buf, first, len1);
+    memcpy(merge_buf + len1, second, len2);
+    merge_buf[len1 + len2] = '\0';
 
-            size_t len1 = strlen(first);
-            size_t len2 = strlen(second);
-            if (len1 + len2 >= sizeof(merge_buf)) {
-                continue;
-            }
+    int id = str_lookup(merge_buf, tok->sorted_vocab, tok->vocab_size);
+    if (id == -1 || !(tok->scores[id] > -1e10f)) return false;
+    *p = (bpe_pair_t){tok->scores[id], left, right, work[left], work[right], id};
+    return true;
+}
 
-            memcpy(merge_buf, first, len1);
-            memcpy(merge_buf + len1, second, len2);
-            merge_buf[len1 + len2] = '\0';
+/* Merges the tokens from slot start on, best pair first, until no pair is in the vocabulary. The pairs wait in a
+ * heap, so a long text costs n log n lookups instead of n * n. Returns -1 when out of memory. */
+static int bpe_merge_range(const eif_bpe_tokenizer_t *tok, int32_t *tokens, int start, int *n_tokens,
+                           bool skip_special)
+{
+    enum { SMALL = 64 };
+    int32_t *work = tokens + start;
+    const int n = *n_tokens - start;
+    if (n < 2) return 0;
 
-            int id = str_lookup(merge_buf, tok->sorted_vocab, tok->vocab_size);
-            if (id != -1 && tok->scores[id] > best_score) {
-                best_score = tok->scores[id];
-                best_id = id;
-                best_idx = i;
-            }
+    int small_links[2 * SMALL];
+    bpe_pair_t small_heap[3 * SMALL];
+    int *links = small_links;
+    bpe_pair_t *heap = small_heap;
+    if (n > SMALL) {
+        links = (int *)malloc((size_t)n * 2 * sizeof(int));
+        heap = (bpe_pair_t *)malloc((size_t)n * 3 * sizeof(bpe_pair_t)); /* n - 1 pairs, at most 2 more per merge */
+        if (!links || !heap) {
+            free(links);
+            free(heap);
+            return -1;
         }
-
-        if (best_idx == -1) {
-            break; /* No more merges possible */
-        }
-
-        work[best_idx] = best_id;
-        for (int i = best_idx + 1; i < *n_tokens - 1; i++) {
-            work[i] = work[i + 1];
-        }
-        (*n_tokens)--;
     }
+    int *prev = links, *next = links + n; /* neighbours still in use, -1 = none */
+    int n_heap = 0;
+    bpe_pair_t p;
+    for (int i = 0; i < n; i++) {
+        prev[i] = i - 1;
+        next[i] = i + 1 < n ? i + 1 : -1;
+        if (i + 1 < n && bpe_pair_find(tok, work, i, i + 1, skip_special, &p)) bpe_pair_push(heap, &n_heap, p);
+    }
+
+    while (n_heap > 0) {
+        p = bpe_pair_pop(heap, &n_heap);
+        if (work[p.left] != p.left_id || work[p.right] != p.right_id || next[p.left] != p.right) continue; /* stale */
+        work[p.left] = p.id;
+        work[p.right] = -1;
+        const int l = prev[p.left], r = next[p.right];
+        next[p.left] = r;
+        if (r >= 0) prev[r] = p.left;
+        const int left = p.left;
+        if (l >= 0 && bpe_pair_find(tok, work, l, left, skip_special, &p)) bpe_pair_push(heap, &n_heap, p);
+        if (r >= 0 && bpe_pair_find(tok, work, left, r, skip_special, &p)) bpe_pair_push(heap, &n_heap, p);
+    }
+
+    int kept = 0;
+    for (int i = 0; i >= 0; i = next[i]) work[kept++] = work[i]; /* slot 0 is never the right half of a merge */
+    *n_tokens = start + kept;
+    if (n > SMALL) {
+        free(links);
+        free(heap);
+    }
+    return 0;
+}
+
+/* The closing bracket of a tag of at most 63 bytes that starts at p. */
+static const char *tag_end(const char *p, const char *end)
+{
+    size_t n = (size_t)(end - p);
+    return (const char *)memchr(p, '>', n < 63 ? n : 63);
 }
 
 int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
@@ -581,8 +664,8 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
 
         /* Check for special control tokens enclosed in <...> (e.g. <|im_start|>, <|im_end|>, <think>, </think>) */
         if (*c == '<') {
-            const char *end_bracket = strchr(c, '>');
-            if (end_bracket && (end_bracket - c) < 63) {
+            const char *end_bracket = tag_end(c, text + text_len);
+            if (end_bracket) {
                 char tag[64];
                 size_t tag_len = (size_t)(end_bracket - c + 1);
                 memcpy(tag, c, tag_len);
@@ -603,8 +686,8 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
             /* stop the chunk at the next special tag so it is handled by the check above */
             for (size_t k = 1; k < plen; k++) {
                 if (c[k] != '<') continue;
-                const char *eb = strchr(c + k, '>');
-                if (eb && (eb - (c + k)) < 63) {
+                const char *eb = tag_end(c + k, end);
+                if (eb) {
                     char tag[64];
                     size_t tl = (size_t)(eb - (c + k) + 1);
                     memcpy(tag, c + k, tl);
@@ -618,7 +701,10 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
                 int id = str_lookup(g_b2u[(uint8_t)c[k]], tok->sorted_vocab, tok->vocab_size);
                 if (id != -1) work[n_tokens++] = id;
             }
-            bpe_merge_range(tok, work, start, &n_tokens, false);
+            if (bpe_merge_range(tok, work, start, &n_tokens, false) != 0) {
+                if (work != stack_work) free(work);
+                return -1;
+            }
             c += plen - 1;
         } else {
             str_buf[0] = *c;
@@ -640,7 +726,10 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
 
     /* 2. Merge best consecutive pairs iteratively (SentencePiece-style vocab) */
     if (!tok->is_byte_bpe) {
-        bpe_merge_range(tok, work, 0, &n_tokens, true);
+        if (bpe_merge_range(tok, work, 0, &n_tokens, true) != 0) {
+            if (work != stack_work) free(work);
+            return -1;
+        }
     }
 
     if (eos && tok->eos_token_id >= 0) {
@@ -672,7 +761,7 @@ const char *eif_bpe_tokenizer_decode(const eif_bpe_tokenizer_t *tok, int32_t tok
     }
 
     /* Convert Byte-Level BPE chars (e.g. Ġ -> ' ', Ċ -> '\n') back to original bytes */
-    static char decode_buf[512];
+    static _Thread_local char decode_buf[512]; /* valid until the next call on this thread */
     size_t out_idx = 0;
     for (size_t i = 0; raw[i] != '\0' && out_idx + 1 < sizeof(decode_buf); ) {
         unsigned char b1 = (unsigned char)raw[i];
@@ -734,13 +823,17 @@ eif_status_t eif_bpe_tokenizer_init_from_vocab(eif_bpe_tokenizer_t *tok,
     tok->vocab_size = vocab_size;
     tok->scores = (float *)malloc((size_t)vocab_size * sizeof(float));
     tok->sorted_vocab = (eif_bpe_token_index_t *)malloc((size_t)vocab_size * sizeof(eif_bpe_token_index_t));
-    if (!tok->sorted_vocab) {
+    if (!tok->sorted_vocab || !tok->scores) {
+        /* the caller keeps the token strings */
+        free(tok->sorted_vocab);
+        free(tok->scores);
+        memset(tok, 0, sizeof(*tok));
         return EIF_STATUS_OUT_OF_MEMORY;
     }
 
-    if (scores && tok->scores) {
+    if (scores) {
         memcpy(tok->scores, scores, (size_t)vocab_size * sizeof(float));
-    } else if (tok->scores) {
+    } else {
         for (int i = 0; i < vocab_size; i++) {
             tok->scores[i] = -(float)i;
         }
@@ -764,8 +857,8 @@ eif_status_t eif_bpe_tokenizer_init_from_vocab(eif_bpe_tokenizer_t *tok,
     }
 
     /* Set or auto-detect special tokens */
-    tok->bos_token_id = bos_id;
-    tok->eos_token_id = eos_id;
+    tok->bos_token_id = bos_id < vocab_size ? bos_id : -1; /* an id without a token would be used as an index */
+    tok->eos_token_id = eos_id < vocab_size ? eos_id : -1;
     if (tok->bos_token_id < 0 || tok->eos_token_id < 0) {
         for (int i = 0; i < vocab_size; i++) {
             if (!tok->vocab[i]) continue;

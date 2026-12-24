@@ -793,7 +793,7 @@ float *qwen35_forward_ex(qwen35_t *m, int tok, int pos, bool compute_logits) {
     size_t dn_scratch_n = conv_dim + val_dim*3 + nv2*2;
     float *dn_scratch = (float *)alloca(dn_scratch_n * sizeof(float));
 
-    if (pos < 0 || pos >= cfg->max_seq_len) return NULL;
+    if (pos < 0 || pos >= cfg->max_seq_len || tok < 0 || tok >= cfg->vocab_size) return NULL;
 
     /* 1. Embed */
     embed_lookup(s->x, &w->had, (const uint8_t *)w->embed, w->embed_s, tok, dim, cfg->quant_embed, cfg->ternary_group);
@@ -1092,6 +1092,8 @@ float *qwen35_prefill(qwen35_t *m, const int *toks, int n_tok, int start_pos, bo
 {
     const qwen35_config_t *cfg = &m->config;
     if (n_tok <= 0) return NULL;
+    for (int t = 0; t < n_tok; t++)
+        if (toks[t] < 0 || toks[t] >= cfg->vocab_size) return NULL;
     float *embs = (float *)malloc(sizeof(float) * (size_t)n_tok * cfg->dim);
     if (!embs) return NULL;
     for (int t = 0; t < n_tok; t++)
@@ -1133,12 +1135,40 @@ size_t qwen35_state_size(const qwen35_config_t *c) {
 /* ============================================================
  * Load from EIF binary (mmap)
  * ============================================================ */
+/* The fixed arrays of qwen35_t (18 DeltaNet + 6 full-attention layers, 64 heads in a_exp) set the counts. The other
+ * limits are far above any real model; inside them no size overflows and the per-call scratch fits on the stack. */
+static bool qwen35_config_plausible(const qwen35_config_t *c) {
+#define IN(v, max) ((v) > 0 && (v) <= (max))
+    return IN(c->dim, 1 << 16) && IN(c->hidden_dim, 1 << 18) && IN(c->vocab_size, 1 << 24) &&
+           IN(c->max_seq_len, 1 << 24) && IN(c->conv_k_size, 1 << 10) &&
+           IN(c->n_heads, 1 << 10) && IN(c->head_dim, 1 << 16) && IN(c->n_kv_heads, c->n_heads) &&
+           c->n_heads % c->n_kv_heads == 0 && (int64_t)c->n_heads * c->head_dim <= 1 << 16 &&
+           IN(c->lin_n_v_heads, 64) && c->lin_n_k_heads == c->lin_n_v_heads &&
+           IN(c->lin_k_head_dim, 1 << 12) && IN(c->lin_v_head_dim, 1 << 12) &&
+           IN(c->n_layers, 24) && c->n_delta >= 0 && c->n_delta <= 18 && c->n_full >= 0 && c->n_full <= 6 &&
+           c->n_delta + c->n_full == c->n_layers && c->quant_lm >= 0 && c->quant_lm <= QWEN35_QTYPE_BITNET_DENSE &&
+           c->quant_embed >= 0 && c->quant_embed <= QWEN35_EMBED_FP32;
+#undef IN
+}
+
+static int qwen35_load_file(qwen35_t *m, const char *path, void *state_mem, size_t state_sz);
+
 int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz) {
     memset(m, 0, sizeof(qwen35_t));
+    int rc = qwen35_load_file(m, path, state_mem, state_sz);
+    if (rc != 0) qwen35_free(m); /* the mapping or the image built from a GGUF */
+    return rc;
+}
 
+static int qwen35_load_file(qwen35_t *m, const char *path, void *state_mem, size_t state_sz) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) { perror("qwen35_load"); return -1; }
-    struct stat st; fstat(fd, &st);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(qwen35_file_header_t)) {
+        close(fd);
+        fprintf(stderr, "qwen35_load: file too short\n");
+        return -3;
+    }
     void *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (data == MAP_FAILED) return -2;
@@ -1147,7 +1177,7 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
 
     /* A standard Qwen3.5 GGUF is repacked in memory into the image layout below. */
     uint32_t first4 = 0;
-    memcpy(&first4, data, st.st_size >= 4 ? 4 : 0);
+    memcpy(&first4, data, 4);
     if (first4 == 0x46554747u) {
         void *img = NULL; size_t img_sz = 0;
         int rc = qwen35_gguf_build_image((const uint8_t *)data, (size_t)st.st_size, &img, &img_sz);
@@ -1165,10 +1195,26 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
         fprintf(stderr, "qwen35_load: bad magic/version\n"); return -3;
     }
 
+    /* ---- Validate the (potentially untrusted) header before use ---- */
+    const size_t fs = (size_t)m->file_size;
+    if ((size_t)hdr->config_offset + 128 + sizeof(m->layer_types) > fs || hdr->weights_offset > fs ||
+        hdr->scales_offset > fs || hdr->norms_offset > fs) {
+        fprintf(stderr, "qwen35_load: header region offsets out of file bounds\n");
+        return -4;
+    }
     memcpy(&m->config, base + hdr->config_offset, sizeof(qwen35_config_t));
+    if (!qwen35_config_plausible(&m->config)) {
+        fprintf(stderr, "qwen35_load: invalid model configuration\n");
+        return -5;
+    }
     /* Layer types: immediately after the 128-byte config block */
-    const uint8_t *lt = base + hdr->config_offset + 128;
-    memcpy(m->layer_types, lt, m->config.n_layers);
+    int n_delta_types = 0;
+    memcpy(m->layer_types, base + hdr->config_offset + 128, (size_t)m->config.n_layers);
+    for (int l = 0; l < m->config.n_layers; l++) n_delta_types += m->layer_types[l] == QWEN35_LAYER_DELTANET;
+    if (n_delta_types != m->config.n_delta) {
+        fprintf(stderr, "qwen35_load: the layer types do not match the layer counts\n");
+        return -5;
+    }
 
     /* Grouped ternary scales ride in the upper bits of quant_lm (see QT_BASE / QT_GROUP). */
     if (m->config.ternary_group != 0) {
@@ -1195,29 +1241,6 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
     }
     const qwen35_config_t *cfg = &m->config;
     qwen35_weights_t *W = &m->weights;
-
-    /* ---- Validate the (potentially untrusted) header before use ---- */
-    {
-        size_t fs = (size_t)m->file_size;
-        const qwen35_config_t *c = cfg;
-        if ((size_t)hdr->config_offset + 128 + (size_t)c->n_layers > fs ||
-            (size_t)hdr->weights_offset > fs || (size_t)hdr->scales_offset > fs ||
-            (size_t)hdr->norms_offset > fs) {
-            fprintf(stderr, "qwen35_load: header region offsets out of file bounds\n");
-            return -4;
-        }
-        if (c->dim <= 0 || c->vocab_size <= 0 || c->hidden_dim <= 0 ||
-            c->n_heads <= 0 || c->head_dim <= 0 || c->n_layers <= 0 ||
-            c->n_layers > 24 || c->n_delta < 0 || c->n_delta > 18 ||
-            c->n_full < 0 || c->n_full > 6 ||
-            (c->n_delta + c->n_full) != c->n_layers ||
-            c->lin_n_k_heads <= 0 || c->lin_n_v_heads <= 0 ||
-            c->lin_k_head_dim <= 0 || c->lin_v_head_dim <= 0 ||
-            c->max_seq_len <= 0 || c->conv_k_size <= 0) {
-            fprintf(stderr, "qwen35_load: invalid model configuration\n");
-            return -5;
-        }
-    }
 
     int dim    = cfg->dim,    vocab = cfg->vocab_size;
     int hidden = cfg->hidden_dim;
@@ -1254,8 +1277,12 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
     const uint8_t *ff_d   = wp; wp += (size_t)24   * PSZ(dim, hidden);
     const float   *dn_cv  = (const float *)wp; wp += (size_t)n_dn * conv_dim * ck * 4;
     const float   *dn_dt  = (const float *)wp; wp += (size_t)n_dn * nv * 4;
-    const float   *dn_al  = (const float *)wp;
+    const float   *dn_al  = (const float *)wp; wp += (size_t)n_dn * nv * 4;
 #undef PSZ
+    if ((size_t)(wp - base) > fs) {
+        fprintf(stderr, "qwen35_load: the weights run past the end of the file\n");
+        return -4;
+    }
 
     /* Assign per-layer pointers */
     int di = 0, fi = 0;
@@ -1308,6 +1335,11 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
         W->ffn[l].down_s  = sc; sc += scale_count(dim, hidden, lq);
     }
 
+    if ((size_t)((const uint8_t *)sc - base) > fs) {
+        fprintf(stderr, "qwen35_load: the scales run past the end of the file\n");
+        return -4;
+    }
+
     /* Norms */
     const float *np = (const float *)(base + hdr->norms_offset);
     for (int l = 0; l < 24; l++) { W->rms_att[l] = np; np += dim; }
@@ -1324,18 +1356,23 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
         }
     }
 
+    if ((size_t)((const uint8_t *)np - base) > fs) {
+        fprintf(stderr, "qwen35_load: the norms run past the end of the file\n");
+        return -4;
+    }
+    const size_t norms_stop = (size_t)hdr->norms_offset + hdr->norms_size;
+    const uint8_t *norms_end = base + (norms_stop < fs ? norms_stop : fs);
+
     /* Hadamard sign vectors follow the QK norms (+-1 floats, width dim then hidden_dim) */
     W->had.block = cfg->hadamard_block;
     W->had.s_dim = W->had.s_hid = NULL;
     if (cfg->hadamard_block > 0) {
-        const float *nend = (const float *)(base + hdr->norms_offset + hdr->norms_size);
-        if (np + dim + hidden > nend) { fprintf(stderr, "qwen35_load: Hadamard signs missing\n"); return -4; }
+        if ((const uint8_t *)(np + dim + hidden) > norms_end) { fprintf(stderr, "qwen35_load: Hadamard signs missing\n"); return -4; }
         W->had.s_dim = np; np += dim;
         W->had.s_hid = np; np += hidden;
     }
 
     /* SubLN scales (if serialized in norms buffer) */
-    const uint8_t *norms_end = base + hdr->norms_offset + hdr->norms_size;
     fi = 0;
     for (int l = 0; l < cfg->n_layers; l++) {
         if (cfg->plain_linear) { /* any serialized SubLN block (all ones) is ignored */
@@ -1375,14 +1412,14 @@ int qwen35_load(qwen35_t *m, const char *path, void *state_mem, size_t state_sz)
     m->state.hb     = A(hidden);
     m->state.hb2    = A(hidden);
     m->state.logits = A(vocab);
-    m->state.att    = A(nh * cfg->max_seq_len);
+    m->state.att    = A((size_t)nh * cfg->max_seq_len);
     for (int i = 0; i < n_dn; i++) {
-        m->state.delta[i].S          = A(nv * kd * vd);
-        m->state.delta[i].conv_state = A(conv_dim * ck);
+        m->state.delta[i].S          = A((size_t)nv * kd * vd);
+        m->state.delta[i].conv_state = A((size_t)conv_dim * ck);
     }
     for (int i = 0; i < n_fa; i++) {
-        m->state.attn[i].k_cache = A(cfg->max_seq_len * kv_dim);
-        m->state.attn[i].v_cache = A(cfg->max_seq_len * kv_dim);
+        m->state.attn[i].k_cache = A((size_t)cfg->max_seq_len * kv_dim);
+        m->state.attn[i].v_cache = A((size_t)cfg->max_seq_len * kv_dim);
     }
 #undef A
 

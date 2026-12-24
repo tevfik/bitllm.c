@@ -187,7 +187,7 @@ typedef struct {
 // =============================================================================
 
 /**
- * @brief Calculate memory required for transformer
+ * @brief Calculate memory required for transformer (SIZE_MAX for a configuration tinyllm_init() refuses)
  */
 size_t tinyllm_memory_size(const tinyllm_config_t *config);
 
@@ -251,7 +251,7 @@ void tinyllm_reset(tinyllm_t *llm);
  * @param llm LLM context
  * @param token Input token
  * @param pos Position in sequence
- * @return Pointer to logits (vocab_size floats)
+ * @return Pointer to logits (vocab_size floats), NULL when the token is not in the vocabulary or pos is out of range
  */
 float *tinyllm_forward(tinyllm_t *llm, tinyllm_token_t token, int pos);
 
@@ -268,7 +268,7 @@ float *tinyllm_forward_embedding_ex(tinyllm_t *llm, const float *embedding, int 
 float *tinyllm_forward_no_logits(tinyllm_t *llm, tinyllm_token_t token, int pos);
 
 /**
- * @brief Extract embedding for a token into destination buffer [dim floats]
+ * @brief Extract embedding for a token into destination buffer [dim floats] (zeros for an unknown token)
  */
 void tinyllm_get_token_embedding(tinyllm_t *llm, tinyllm_token_t token, float *out_emb);
 

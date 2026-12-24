@@ -117,7 +117,7 @@ typedef struct {
 } eif_llm_t;
 
 /**
- * @brief Auto-detect model architecture from binary file header.
+ * @brief Auto-detect model architecture from binary file header (the file name does not count).
  *
  * @param model_path Path to model file (.eifm or .bin)
  * @return Detected architecture enum
@@ -140,7 +140,8 @@ size_t eif_llm_compute_buffer_size(const char *model_path);
  *
  * @param llm            Engine handle to initialize
  * @param model_path     Path to model binary (.eifm or .bin)
- * @param tokenizer_path Path to tokenizer.bin (if NULL, auto-discovered in model directory)
+ * @param tokenizer_path Path to tokenizer.bin. If NULL or missing: the vocabulary inside a GGUF model, else a
+ *                       tokenizer.bin in the model directory
  * @param buffer         Memory buffer for model weights & state (if NULL, allocates buffer)
  * @param buffer_size    Size of memory buffer
  * @return 0 on success, negative error code on failure
@@ -226,7 +227,7 @@ void eif_llm_vision_input_free(eif_llm_vision_input_t *v);
 
 /**
  * @brief Generate DocTags from already encoded visual tokens (see eif_llm_encode_vision_docling()).
- * @return Number of generated tokens, or negative on error.
+ * @return Number of generated tokens, or negative on error (-5: @p llm is not a Granite-Docling model).
  */
 int eif_llm_generate_vision_docling_from(eif_llm_t *llm, const eif_llm_vision_input_t *vin, const char *prompt,
                                          const eif_llm_gen_config_t *cfg,

@@ -59,6 +59,7 @@ int eif_bert_embed_gemma(eif_bert_t *bert, const char *text, float *out_embeddin
     if (!tokens) return -1;
     int T = eif_bert_tokenize(bert, text, tokens, max_tokens);
     if (T <= 0) { free(tokens); return -2; }
+    if (!bert_tokens_valid(bert, tokens, T)) { free(tokens); return -3; }
 
     int dim = bert->config.dim_model > 0 ? bert->config.dim_model : bert->config.dim;
     int inter_dim = bert->config.intermediate_dim;
@@ -327,6 +328,7 @@ int eif_bert_embed_gemma2(eif_bert_t *bert, const char *text, float *out_embeddi
             if (n > 0) { T = n; fprintf(stderr, "eif_bert: forced %d tokens\n", n); }
         }
     }
+    if (!bert_tokens_valid(bert, tokens, T)) { free(tokens); return -3; }
 
     const int dim_m     = bert->config.dim_model;
     const int dim_out   = bert->config.dim;

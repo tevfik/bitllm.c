@@ -6,6 +6,7 @@
 #include "eif_bert_internal.h"
 
 #define BILGE_MAX_LAYERS 64
+#define BILGE_MAX_ROW 8192 /* longest NanoQuant row (width or rank) the kernels expand */
 #define BILGE_LIN(t, l) ((t) * BILGE_MAX_LAYERS + (l))
 
 typedef struct {

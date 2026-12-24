@@ -382,7 +382,8 @@ static int gpu_try_locked(eif_bert_t *bert, eif_bilge_model_t *m, const int32_t 
     G.rope_orig = bert->config.rope_orig_max > 0.0f ? bert->config.rope_orig_max : 8192.0f;
     G.theta = bert->config.rope_freq_base > 0.0f ? bert->config.rope_freq_base : 500000.0f;
     float *X = bert->scratch_seq_x;
-    eif_bilge_embed_tokens_cpu(m, tokens, T, bert->vocab.vocab_size, X);
+    int known = bert->vocab.vocab_size < bert->config.vocab_size ? bert->vocab.vocab_size : bert->config.vocab_size;
+    eif_bilge_embed_tokens_cpu(m, tokens, T, known, X);
     if (!eif_gpu_buf_upload(&G.ctx, G.gx, 0, X, (size_t)T * (size_t)m->dim * sizeof(float))) return 0;
     if (!record_forward(m, T)) {
         eif_gpu_cmd_submit(&G.ctx); /* close the recording; fall back to the CPU */

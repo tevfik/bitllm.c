@@ -52,7 +52,7 @@ eif_status_t eif_bpe_tokenizer_load(eif_bpe_tokenizer_t *tok, const char *filena
  * @brief Initialize BPE tokenizer directly from an in-memory vocabulary array (e.g. extracted from GGUF).
  *
  * @param tok        Tokenizer handle to initialize
- * @param tokens     Array of allocated string tokens (ownership transferred to tokenizer)
+ * @param tokens     Array of allocated string tokens (ownership transferred to tokenizer on success)
  * @param scores     Array of float token scores (can be NULL)
  * @param vocab_size Number of tokens
  * @param bos_id     BOS token id (-1 for auto-detect)
@@ -85,7 +85,8 @@ int eif_bpe_tokenizer_encode(const eif_bpe_tokenizer_t *tok, const char *text,
  *
  * @param tok            Loaded tokenizer
  * @param token_id       Token ID to decode
- * @return String slice pointer (null-terminated), or empty string if invalid
+ * @return String slice pointer (null-terminated), or empty string if invalid; valid until the next call on
+ *                       the same thread
  */
 const char *eif_bpe_tokenizer_decode(const eif_bpe_tokenizer_t *tok, int32_t token_id);
 

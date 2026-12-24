@@ -185,8 +185,15 @@ int bert_gpu_gemm(float *Y, const void *W, const float *X, const float *bias, in
 
 void bert_rope_neox(float *x, int pos, int hd, float freq_base);
 
+/* Whether a tensor holds `elems` elements in the layout `type`, in which the forward pass reads it. */
+static inline bool bert_tensor_covers(const gguf_tensor_desc_t *t, uint32_t type, uint64_t elems)
+{
+    return gguf_type_bytes(t->type, gguf_tensor_elems(t)) >= gguf_type_bytes(type, elems);
+}
+
 /* eif_bert.c */
 int bert_token_cap(const eif_bert_t *bert);
+bool bert_tokens_valid(const eif_bert_t *bert, const int32_t *tokens, int T); /* all have an embedding row */
 
 /* eif_bert_modern.c */
 int eif_bert_forward_modern(eif_bert_t *bert, const int32_t *tokens, int T);

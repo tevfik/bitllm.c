@@ -31,6 +31,13 @@ int bert_token_cap(const eif_bert_t *bert)
     return cap;
 }
 
+bool bert_tokens_valid(const eif_bert_t *bert, const int32_t *tokens, int T)
+{
+    for (int t = 0; t < T; t++)
+        if (tokens[t] < 0 || tokens[t] >= bert->config.vocab_size) return false;
+    return true;
+}
+
 /* =============================================================================
  * Model Loading (Zero-Copy mmap)
  * ============================================================================= */
@@ -40,6 +47,19 @@ static inline size_t align64(size_t sz)
     return (sz + 63) & ~63;
 }
 
+/* Limits far above any real encoder; inside them no size computed from the configuration overflows. */
+static bool bert_config_plausible(const eif_bert_config_t *c)
+{
+    return c->dim > 0 && c->dim <= 1 << 17 && c->intermediate_dim > 0 && c->intermediate_dim <= 1 << 18 &&
+           c->n_layers > 0 && c->n_layers <= 1024 && c->n_heads > 0 && c->n_heads <= 4096 && c->n_heads <= c->dim &&
+           c->max_seq_len > 0;
+}
+
+/* The INT8 layouts store rows of whole 32-element blocks. */
+static bool bert_blocks_whole(const eif_bert_config_t *c)
+{
+    return c->qtype == 0 || (c->dim % 32 == 0 && c->intermediate_dim % 32 == 0);
+}
 
 /* Common setup for vocab hash table and scratch memory */
 static int bert_setup_vocab_and_scratch(eif_bert_t *bert)
@@ -68,7 +88,8 @@ static int bert_setup_vocab_and_scratch(eif_bert_t *bert)
     if (bpe_prefix_count > 50) {
         bert->vocab.tok_type = EBERT_TOKENIZER_BPE;
         bert->vocab.is_spm_prefix = false;
-        eif_bpe_tokenizer_init_from_vocab(&bert->vocab.bpe_tok, bert->vocab.tokens, NULL, bert->vocab.vocab_size, bert->vocab.cls_id, bert->vocab.sep_id);
+        if (eif_bpe_tokenizer_init_from_vocab(&bert->vocab.bpe_tok, bert->vocab.tokens, NULL, bert->vocab.vocab_size,
+                                              bert->vocab.cls_id, bert->vocab.sep_id) != 0) return -8;
         bert->vocab.bpe_tok.pretok_gpt2 = true;
     } else if (spm_prefix_count > 50) {
         bert->vocab.tok_type = EBERT_TOKENIZER_SPM;
@@ -145,6 +166,108 @@ static int bert_setup_vocab_and_scratch(eif_bert_t *bert)
     return 0;
 }
 
+/* The per-layer pointer arrays, zeroed; eif_bert_free releases what was allocated when one fails. */
+static int bert_alloc_layer_arrays(eif_bert_t *bert, bool scales)
+{
+    const size_t n = (size_t)bert->config.n_layers;
+    const void ***mats[] = {&bert->weights.q_w, &bert->weights.k_w, &bert->weights.v_w, &bert->weights.out_w,
+                            &bert->weights.ffn_up_w, &bert->weights.ffn_down_w};
+    const float ***vecs[] = {&bert->weights.q_b, &bert->weights.k_b, &bert->weights.v_b, &bert->weights.out_b,
+                             &bert->weights.ffn_up_b, &bert->weights.ffn_down_b, &bert->weights.att_norm_w,
+                             &bert->weights.att_norm_b, &bert->weights.ffn_norm_w, &bert->weights.ffn_norm_b};
+    const float ***scale[] = {&bert->weights.q_w_scales, &bert->weights.k_w_scales, &bert->weights.v_w_scales,
+                              &bert->weights.out_w_scales, &bert->weights.ffn_up_w_scales, &bert->weights.ffn_down_w_scales};
+    for (size_t i = 0; i < sizeof(mats) / sizeof(mats[0]); i++)
+        if (!(*mats[i] = (const void **)calloc(n, sizeof(void *)))) return -1;
+    for (size_t i = 0; i < sizeof(vecs) / sizeof(vecs[0]); i++)
+        if (!(*vecs[i] = (const float **)calloc(n, sizeof(float *)))) return -1;
+    for (size_t i = 0; scales && i < sizeof(scale) / sizeof(scale[0]); i++)
+        if (!(*scale[i] = (const float **)calloc(n, sizeof(float *)))) return -1;
+    return 0;
+}
+
+/* What the forward passes read of a layer's tensors, given as columns x rows: 'd' hidden width, 'i' FFN width,
+ * '3' = 3 d (fused Q, K, V), 'I' = 2 i (fused gate), 'q' all heads, 'k' all KV heads, 'h' one head, '1' = 1. */
+enum { ENC_PLAIN = 1, ENC_MODERN = 2, ENC_GEMMA = 4, ENC_GEMMA2 = 8, ENC_ALL = 15 };
+static const struct { const char *fmt; char cols, rows; uint8_t enc; } LAYER_TENSORS[] = {
+    {"blk.%d.attn_q.weight", 'd', 'q', ENC_ALL}, {"blk.%d.attn_k.weight", 'd', 'k', ENC_ALL},
+    {"blk.%d.attn_v.weight", 'd', 'k', ENC_ALL}, {"blk.%d.attn_qkv.weight", 'd', '3', ENC_PLAIN | ENC_MODERN},
+    {"blk.%d.attn_output.weight", 'q', 'd', ENC_ALL}, {"blk.%d.ffn_up.weight", 'd', 'i', ENC_ALL & ~ENC_MODERN},
+    {"blk.%d.ffn_up.weight", 'd', 'I', ENC_MODERN}, {"blk.%d.ffn_gate.weight", 'd', 'i', ENC_ALL & ~ENC_MODERN},
+    {"blk.%d.ffn_down.weight", 'i', 'd', ENC_ALL}, {"blk.%d.inp_gate.weight", 'd', 'd', ENC_GEMMA2},
+    {"blk.%d.proj.weight", 'd', 'd', ENC_GEMMA2},
+    /* the vectors are F32 whatever the type of the weights */
+    {"blk.%d.attn_q.bias", 'q', '1', ENC_PLAIN | ENC_GEMMA}, {"blk.%d.attn_k.bias", 'k', '1', ENC_PLAIN | ENC_GEMMA},
+    {"blk.%d.attn_v.bias", 'k', '1', ENC_PLAIN | ENC_GEMMA}, {"blk.%d.attn_qkv.bias", '3', '1', ENC_PLAIN},
+    {"blk.%d.attn_output.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.ffn_up.bias", 'i', '1', ENC_PLAIN},
+    {"blk.%d.ffn_down.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.attn_output_norm.weight", 'd', '1', ENC_PLAIN},
+    {"blk.%d.attn_output_norm.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.layer_output_norm.weight", 'd', '1', ENC_PLAIN},
+    {"blk.%d.layer_output_norm.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.attn_norm_2.weight", 'd', '1', ENC_PLAIN},
+    {"blk.%d.attn_norm_2.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.attn_q_norm.weight", 'd', '1', ENC_PLAIN},
+    {"blk.%d.attn_q_norm.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.attn_k_norm.weight", 'd', '1', ENC_PLAIN},
+    {"blk.%d.attn_k_norm.bias", 'd', '1', ENC_PLAIN}, {"blk.%d.attn_q_norm.weight", 'h', '1', ENC_GEMMA | ENC_GEMMA2},
+    {"blk.%d.attn_k_norm.weight", 'h', '1', ENC_GEMMA | ENC_GEMMA2},
+    {"blk.%d.attn_norm.weight", 'd', '1', ENC_ALL & ~ENC_PLAIN}, {"blk.%d.ffn_norm.weight", 'd', '1', ENC_ALL & ~ENC_PLAIN},
+    {"blk.%d.post_attention_norm.weight", 'd', '1', ENC_GEMMA | ENC_GEMMA2},
+    {"blk.%d.post_ffw_norm.weight", 'd', '1', ENC_GEMMA | ENC_GEMMA2}, {"blk.%d.post_norm.weight", 'd', '1', ENC_GEMMA2},
+    {"blk.%d.layer_output_scale.weight", '1', '1', ENC_GEMMA2} };
+
+/* Refuses (-9) a model with a tensor smaller than its configuration says: it would be read past its end. */
+static int bert_check_tensor_sizes(const eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, uint64_t n_tensors)
+{
+    const eif_bert_config_t *c = &bert->config;
+    const int enc = c->arch_modern ? ENC_MODERN : c->norm_style == 0 ? ENC_PLAIN : c->n_embd_per_layer > 0 ? ENC_GEMMA2 : ENC_GEMMA;
+    const uint64_t dim = (uint64_t)(c->dim_model > 0 ? c->dim_model : c->dim), inter = (uint64_t)c->intermediate_dim;
+    const uint32_t weight_type = c->qtype == 2 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_F32;
+    const gguf_tensor_desc_t *td;
+    char name[128];
+    for (int l = 0; l < c->n_layers; l++) {
+        uint64_t head = dim / (uint64_t)c->n_heads, all_q = dim, all_kv = dim;
+        if (enc == ENC_GEMMA && c->n_kv_heads > 0) all_kv = head * (uint64_t)c->n_kv_heads;
+        if (enc == ENC_GEMMA2) {
+            head = (uint64_t)bert->weights.g2_head_dim[l];
+            all_q = head * (uint64_t)c->n_heads;
+            all_kv = head * (uint64_t)bert->weights.g2_n_kv[l];
+        }
+        for (size_t u = 0; u < sizeof(LAYER_TENSORS) / sizeof(LAYER_TENSORS[0]); u++) {
+            if (!(LAYER_TENSORS[u].enc & enc)) continue;
+            snprintf(name, sizeof(name), LAYER_TENSORS[u].fmt, l);
+            if (!(td = gguf_find_desc(tdescs, n_tensors, name))) continue;
+            uint64_t want = 1;
+            const char shape[2] = {LAYER_TENSORS[u].cols, LAYER_TENSORS[u].rows};
+            for (int s = 0; s < 2; s++) {
+                switch (shape[s]) {
+                case 'd': want *= dim; break;
+                case '3': want *= 3 * dim; break;
+                case 'i': want *= inter; break;
+                case 'I': want *= 2 * inter; break;
+                case 'q': want *= all_q; break;
+                case 'k': want *= all_kv; break;
+                case 'h': want *= head; break;
+                default: break;
+                }
+            }
+            if (!bert_tensor_covers(td, shape[1] == '1' ? GGUF_TYPE_F32 : weight_type, want)) goto too_small;
+        }
+    }
+    const struct { const char *name; uint64_t want; uint32_t type; } once[] = {
+        {"token_embd_norm.weight", dim, GGUF_TYPE_F32}, {"token_embd_norm.bias", dim, GGUF_TYPE_F32},
+        {"token_types.weight", dim * (uint64_t)bert->weights.type_rows, GGUF_TYPE_F32},
+        {"output_norm.weight", dim, GGUF_TYPE_F32}, {"per_layer_proj_norm.weight", dim, GGUF_TYPE_F32},
+        {"output.weight", dim * (uint64_t)c->dim, weight_type} };
+    for (size_t u = 0; u < sizeof(once) / sizeof(once[0]); u++) {
+        if (strcmp(once[u].name, "output.weight") == 0 && enc != ENC_GEMMA2) continue; /* not read */
+        snprintf(name, sizeof(name), "%s", once[u].name);
+        td = gguf_find_desc(tdescs, n_tensors, name);
+        if (td && !bert_tensor_covers(td, once[u].type, once[u].want)) goto too_small;
+    }
+    return 0;
+
+too_small:
+    fprintf(stderr, "eif_bert: tensor %s (type %u) is smaller than the model configuration needs\n", name, td->type);
+    return -9;
+}
+
 /* 1. Native GGUF BERT Loader */
 static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file_sz)
 {
@@ -169,6 +292,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     int nq_version = 0;
     char hidden_act[16] = "";
     char arch_name[64] = {0};
+    uint64_t n_scores = 0;
+    const uint64_t max_strings = 1u << 28; /* tokens or merges */
 
     for (uint64_t i = 0; i < n_kv; i++) {
         char key[128];
@@ -265,7 +390,7 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             uint32_t itype = gguf_read_u32(&p);
             uint64_t count = gguf_read_u64(&p);
             if (itype != 8) { fprintf(stderr, "eif_bert: tokenizer.ggml.merges is not a string array\n"); return -6; }
-            if (count > (uint64_t)(end - p) / 8 + 1) return -6;
+            if (count > (uint64_t)(end - p) / 8 + 1 || count > max_strings || bert->vocab.merge_strs) return -6;
             bert->vocab.merge_strs = (char **)calloc((size_t)count, sizeof(char *));
             if (!bert->vocab.merge_strs) return -8;
             bert->vocab.n_merges = (int)count;
@@ -284,7 +409,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             uint32_t itype = gguf_read_u32(&p);
             uint64_t count = gguf_read_u64(&p);
             if (itype != 6) { fprintf(stderr, "eif_bert: tokenizer.ggml.scores is not float32\n"); return -6; }
-            if (count > (uint64_t)(end - p) / 4) return -6;
+            if (count > (uint64_t)(end - p) / 4 || bert->vocab.scores) return -6;
+            n_scores = count;
             bert->vocab.scores = (float *)malloc((size_t)count * sizeof(float));
             if (!bert->vocab.scores) return -8;
             memcpy(bert->vocab.scores, p, (size_t)count * sizeof(float));
@@ -294,8 +420,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             if (!gguf_has_bytes(p, end, 12)) return -6;
             uint32_t itype = gguf_read_u32(&p);
             uint64_t count = gguf_read_u64(&p);
-            (void)itype;
-            if (count > (uint64_t)(end - p) / 8 + 1) return -6;
+            if (itype != 8) { fprintf(stderr, "eif_bert: tokenizer.ggml.tokens is not a string array\n"); return -6; }
+            if (count > (uint64_t)(end - p) / 8 + 1 || count > max_strings || bert->vocab.tokens) return -6;
 
             bert->vocab.vocab_size = (int)count;
             bert->vocab.tokens = (char **)calloc((size_t)count, sizeof(char *));
@@ -331,6 +457,15 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     bert->config.n_layers = n_layers;
     bert->config.n_heads = n_heads;
     bert->config.max_seq_len = max_seq;
+    if (!bert_config_plausible(&bert->config)) {
+        fprintf(stderr, "eif_bert: implausible model configuration (dim %d, ffn %d, layers %d, heads %d, context %d)\n",
+                dim, inter_dim, n_layers, n_heads, max_seq);
+        return -6;
+    }
+    if (bert->vocab.scores && n_scores < (uint64_t)bert->vocab.vocab_size) {
+        fprintf(stderr, "eif_bert: tokenizer.ggml.scores has fewer entries than tokenizer.ggml.tokens\n");
+        return -6;
+    }
     bert->config.n_kv_heads = n_kv_heads;
     bert->config.rope_freq_base = rope_freq > 0.0f ? rope_freq : 10000.0f;
     bert->config.rope_freq_base_swa = rope_freq_swa > 0.0f ? rope_freq_swa : 10000.0f;
@@ -348,7 +483,6 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     { const char *kc = getenv("EIF_SPM_KEEP_CASE"); if (kc && kc[0] == '1') bert->vocab.lowercase = false; }
     if (alignment == 0) alignment = 32;
     if (alignment < 4 || (alignment & (alignment - 1)) != 0) return -6;
-    if (n_heads <= 0) return -6;
     bert->config.norm_eps = rms_eps > 0.0f ? rms_eps : 1e-12f;
     bert->config.head_dim = dim / n_heads;
     bert->config.att_type = 0;
@@ -389,12 +523,13 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         bert->config.dim_model = dim;
         /* config.dim becomes the OUTPUT embedding dim (embedding_length_out) */
         if (dim_out > 0 && dim_out != dim) dim = dim_out;
+        if (dim > 1 << 17 || (int64_t)bert->config.dim_model * n_layers > 1 << 18) return -6;
         bert->config.dim = dim;
         bert->config.attn_scale = 1.0f;
     }
 
     /* Parse tensor directory */
-    if (n_tensors > (uint64_t)(end - p) / 16 + 1) return -6;
+    if (n_tensors > (uint64_t)(end - p) / 16 + 1 || n_tensors > INT32_MAX) return -6;
     gguf_tensor_desc_t *tdescs = (gguf_tensor_desc_t *)calloc((size_t)n_tensors, sizeof(gguf_tensor_desc_t));
     if (!tdescs) return -7;
 
@@ -437,51 +572,49 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         }
     }
 
+    /* The rows the table really has: config.vocab_size bounds the token ids in the forward pass. */
+    if (bert->weights.token_emb) {
+        const int width = bert->config.dim_model > 0 ? bert->config.dim_model : dim;
+        uint64_t rows = gguf_tensor_elems(gguf_find_desc(tdescs, n_tensors, "token_embd.weight")) / (uint64_t)width;
+        bert->config.vocab_size = rows < INT32_MAX ? (int)rows : INT32_MAX;
+        if (bert->config.qtype != 0 && (width % 32 != 0 || !bert_blocks_whole(&bert->config))) {
+            fprintf(stderr, "eif_bert: Q8_0 weights need widths of whole 32-element blocks (dim %d, ffn %d)\n", width, inter_dim);
+            free(tdescs);
+            return -9;
+        }
+    }
+
     uint32_t pos_type = 0;
     const void *raw_pos = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "position_embd.weight", &pos_type);
     /* Actual row count of the position table: never trust max_seq blindly —
      * several published GGUF encoders store fewer positional rows than
      * bert.context_length, and reading past the table produces NaN. */
     bert->weights.pos_rows = max_seq;
-    for (int ti = 0; ti < (int)n_tensors; ti++) {
-        if (strcmp(tdescs[ti].name, "position_embd.weight") == 0) {
-            /* GGUF ne[0] is the hidden width, ne[1] the number of positions */
-            if (tdescs[ti].n_dims > 1 && tdescs[ti].ne[1] > 0) bert->weights.pos_rows = (int)tdescs[ti].ne[1];
+    if (raw_pos) {
+        uint64_t rows = gguf_tensor_elems(gguf_find_desc(tdescs, n_tensors, "position_embd.weight")) / (uint64_t)dim;
+        if (rows == 0 || rows > INT32_MAX || (pos_type == 8 && dim % 32 != 0) || (pos_type != 0 && pos_type != 1 && pos_type != 8)) {
+            fprintf(stderr, "eif_bert: position_embd.weight (type %u, %llu rows) is not usable\n", pos_type, (unsigned long long)rows);
+            free(tdescs);
+            return -10;
         }
+        bert->weights.pos_rows = (int)rows;
     }
-    if (pos_type == 8 && raw_pos) {
-        /* only the rows that exist in the file (see pos_rows above) */
-        float *dequant_pos = (float *)malloc((size_t)bert->weights.pos_rows * dim * sizeof(float));
-        if (!dequant_pos) { free(tdescs); return -8; }
-        int blocks_dim = dim / 32;
-        const uint8_t *w_bytes = (const uint8_t *)raw_pos;
-        for (int t = 0; t < bert->weights.pos_rows; t++) {
-            const uint8_t *w_row = w_bytes + (size_t)t * (blocks_dim * 34);
-            for (int b = 0; b < blocks_dim; b++) {
-                const uint8_t *blk = w_row + b * 34;
+    if (raw_pos && pos_type != 0) { /* Q8_0 or F16: expand to F32, only the rows that exist in the file */
+        const size_t n_pos = (size_t)bert->weights.pos_rows * (size_t)dim;
+        float *table = (float *)malloc(n_pos * sizeof(float));
+        if (!table) { free(tdescs); return -8; }
+        if (pos_type == 8) {
+            for (size_t b = 0; b < n_pos / 32; b++) {
+                const uint8_t *blk = (const uint8_t *)raw_pos + b * 34;
                 float scale = fp16_to_fp32(*(const uint16_t *)blk);
                 const int8_t *wb = (const int8_t *)(blk + 2);
-                for (int c = 0; c < 32; c++) {
-                    dequant_pos[t * dim + b * 32 + c] = (float)wb[c] * scale;
-                }
+                for (int c = 0; c < 32; c++) table[b * 32 + c] = (float)wb[c] * scale;
             }
-        }
-        bert->weights.pos_emb = dequant_pos;
-        bert->weights.pos_emb_allocated = true;
-    } else if (pos_type == 1 && raw_pos) {
-        /* FP16 table stored directly — expand to FP32 instead of
-         * reinterpret-casting the raw bytes as floats. */
-        float *dequant_pos = (float *)malloc((size_t)bert->weights.pos_rows * dim * sizeof(float));
-        if (dequant_pos) {
-            const uint16_t *w16 = (const uint16_t *)raw_pos;
-            for (int t = 0; t < bert->weights.pos_rows * dim; t++)
-                dequant_pos[t] = fp16_to_fp32(w16[t]);
-            bert->weights.pos_emb = dequant_pos;
-            bert->weights.pos_emb_allocated = true;
         } else {
-            bert->weights.pos_emb = (const float *)raw_pos;
-            bert->weights.pos_emb_allocated = false;
+            for (size_t i = 0; i < n_pos; i++) table[i] = fp16_to_fp32(((const uint16_t *)raw_pos)[i]);
         }
+        bert->weights.pos_emb = table;
+        bert->weights.pos_emb_allocated = true;
     } else {
         bert->weights.pos_emb = (const float *)raw_pos;
         bert->weights.pos_emb_allocated = false;
@@ -493,9 +626,10 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     }
     bert->weights.type_emb   = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, "token_types.weight", NULL);
     bert->weights.type_rows  = 1;
-    for (int ti = 0; ti < (int)n_tensors; ti++)
-        if (strcmp(tdescs[ti].name, "token_types.weight") == 0 && tdescs[ti].n_dims > 1 && tdescs[ti].ne[1] > 0)
-            bert->weights.type_rows = (int)tdescs[ti].ne[1];
+    if (bert->weights.type_emb) {
+        const gguf_tensor_desc_t *tt = gguf_find_desc(tdescs, n_tensors, "token_types.weight");
+        if (tt->n_dims > 1 && tt->ne[1] > 0) bert->weights.type_rows = tt->ne[1] < 256 ? (int)tt->ne[1] : 256; /* segment ids are bytes */
+    }
     {   /* cross-encoder / reranker head, see cls_mode in eif_bert.h */
         uint32_t ct = 0, cot = 0;
         const void *cw = find_gguf_tensor(tdescs, (int)n_tensors, data_start, "cls.weight", &ct);
@@ -505,6 +639,20 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         int cw_rows = 0;   /* second dimension of cls.weight: dim for a dense layer, 1 (or absent) for a projection */
         for (int ti = 0; ti < (int)n_tensors; ti++)
             if (strcmp(tdescs[ti].name, "cls.weight") == 0) cw_rows = tdescs[ti].n_dims > 1 ? (int)tdescs[ti].ne[1] : 1;
+        {   /* the sizes each of the three layouts below reads */
+            const int dense = cw && cb && co && cw_rows == dim;
+            const struct { const char *name; uint64_t want; } head[] = {
+                {"cls.weight", dense ? (uint64_t)dim * (uint64_t)dim : (uint64_t)dim}, {"cls.bias", dense ? (uint64_t)dim : 1},
+                {"cls.output.weight", (uint64_t)dim}, {"cls.output.bias", 1} };
+            for (size_t u = 0; u < sizeof(head) / sizeof(head[0]); u++) {
+                const gguf_tensor_desc_t *td = gguf_find_desc(tdescs, n_tensors, head[u].name);
+                if (!td || (gguf_tensor_elems(td) >= head[u].want && (u % 2 == 0 || td->type == GGUF_TYPE_F32) &&
+                            (td->type != GGUF_TYPE_Q8_0 || dim % 32 == 0))) continue;
+                fprintf(stderr, "eif_bert: reranker head tensor %s (type %u) does not fit the model\n", td->name, td->type);
+                free(tdescs);
+                return -9;
+            }
+        }
         /* [dim] vector as FP32: used in place when FP32, converted when FP16 */
         #define CLS_VEC_F32(src, type, owned, out) do { \
             if ((type) == 0) (out) = (const float *)(src); \
@@ -542,33 +690,10 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
     bert->weights.emb_norm_w = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, "token_embd_norm.weight", NULL);
     bert->weights.emb_norm_b = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, "token_embd_norm.bias", NULL);
 
-    size_t arr_sz = (size_t)n_layers * sizeof(void *);
-    bert->weights.q_w            = (const void **)malloc(arr_sz);
-    bert->weights.q_w_scales     = NULL;
-    bert->weights.q_b            = (const float **)malloc(arr_sz);
-    bert->weights.k_w            = (const void **)malloc(arr_sz);
-    bert->weights.k_w_scales     = NULL;
-    bert->weights.k_b            = (const float **)malloc(arr_sz);
-    bert->weights.v_w            = (const void **)malloc(arr_sz);
-    bert->weights.v_w_scales     = NULL;
-    bert->weights.v_b            = (const float **)malloc(arr_sz);
-    bert->weights.out_w          = (const void **)malloc(arr_sz);
-    bert->weights.out_w_scales   = NULL;
-    bert->weights.out_b          = (const float **)malloc(arr_sz);
-    bert->weights.att_norm_w     = (const float **)malloc(arr_sz);
-    bert->weights.att_norm_b     = (const float **)malloc(arr_sz);
-    bert->weights.ffn_up_w       = (const void **)malloc(arr_sz);
-    bert->weights.ffn_up_w_scales = NULL;
-    bert->weights.ffn_up_b       = (const float **)malloc(arr_sz);
-    bert->weights.ffn_down_w     = (const void **)malloc(arr_sz);
-    bert->weights.ffn_down_w_scales = NULL;
-    bert->weights.ffn_down_b     = (const float **)malloc(arr_sz);
-    bert->weights.ffn_norm_w     = (const float **)malloc(arr_sz);
-    bert->weights.ffn_norm_b     = (const float **)malloc(arr_sz);
+    if (bert_alloc_layer_arrays(bert, false) != 0) { free(tdescs); return -8; }
     bert->weights.ffn_gate_w     = NULL;
     bert->weights.q_norm_w = bert->weights.q_norm_b = NULL;
     bert->weights.k_norm_w = bert->weights.k_norm_b = NULL;
-    bert->weights.att_norm2_w = bert->weights.att_norm2_b = NULL;
 
     /* Optional tensors: probe layer 0 to decide whether to allocate the arrays */
     {
@@ -585,6 +710,12 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         if (has_norm2) {
             bert->weights.att_norm2_w = (const float **)calloc((size_t)n_layers, sizeof(void *));
             bert->weights.att_norm2_b = (const float **)calloc((size_t)n_layers, sizeof(void *));
+        }
+        if ((has_gate && !bert->weights.ffn_gate_w) ||
+            (has_qkn && (!bert->weights.q_norm_w || !bert->weights.q_norm_b || !bert->weights.k_norm_w || !bert->weights.k_norm_b)) ||
+            (has_norm2 && (!bert->weights.att_norm2_w || !bert->weights.att_norm2_b))) {
+            free(tdescs);
+            return -8;
         }
     }
 
@@ -691,36 +822,13 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
         for (int l = 0; l < n_layers && bad < 0; l++)
             if (!bert->weights.att_norm_w[l] || !bert->weights.ffn_norm_w[l] ||
                 (bert->weights.att_norm2_w && !bert->weights.att_norm2_w[l]) ||
+                (bert->weights.q_norm_w && (!bert->weights.q_norm_w[l] || !bert->weights.k_norm_w[l])) ||
                 (bert->weights.ffn_gate_w && !bert->weights.ffn_gate_w[l])) bad = l;
         if (bad >= 0) {
             fprintf(stderr, "eif_bert: architecture '%s' is not supported: token_embd_norm or the norm or gate "
                             "tensors of layer %d are missing\n", arch_name, bad);
             free(tdescs);
             return -9;
-        }
-        /* A tensor smaller than the configuration says would be read past its end. */
-        static const struct { const char *fmt; char cols, rows; } used[] = {
-            {"blk.%d.attn_q.weight", 'd', 'd'}, {"blk.%d.attn_k.weight", 'd', 'd'}, {"blk.%d.attn_v.weight", 'd', 'd'},
-            {"blk.%d.attn_qkv.weight", 'd', '3'}, {"blk.%d.attn_output.weight", 'd', 'd'},
-            {"blk.%d.ffn_up.weight", 'd', 'i'}, {"blk.%d.ffn_gate.weight", 'd', 'i'}, {"blk.%d.ffn_down.weight", 'i', 'd'},
-            {"blk.%d.attn_output_norm.weight", 'd', '1'}, {"blk.%d.layer_output_norm.weight", 'd', '1'},
-            {"blk.%d.attn_norm_2.weight", 'd', '1'}, {"token_embd_norm.weight", 'd', '1'} };
-        for (int l = 0; l < n_layers; l++) {
-            for (size_t u = 0; u < sizeof(used) / sizeof(used[0]); u++) {
-                snprintf(tname, sizeof(tname), used[u].fmt, l);
-                const gguf_tensor_desc_t *td = gguf_find_desc(tdescs, n_tensors, tname);
-                if (!td) continue;
-                uint64_t want = (uint64_t)(used[u].cols == 'i' ? inter_dim : dim);
-                if (used[u].rows == 'd') want *= (uint64_t)dim;
-                else if (used[u].rows == '3') want *= (uint64_t)dim * 3;
-                else if (used[u].rows == 'i') want *= (uint64_t)inter_dim;
-                uint32_t rt = (used[u].rows != '1' && bert->config.qtype == 2) ? GGUF_TYPE_Q8_0 : GGUF_TYPE_F32;
-                if (gguf_type_bytes(td->type, gguf_tensor_elems(td)) < gguf_type_bytes(rt, want)) {
-                    fprintf(stderr, "eif_bert: tensor %s (type %u) is smaller than the model configuration needs\n", tname, td->type);
-                    free(tdescs);
-                    return -9;
-                }
-            }
         }
     }
 
@@ -761,6 +869,17 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             bert->weights.q_norm_w = (const float **)calloc((size_t)n_layers, sizeof(float *));
             bert->weights.k_norm_w = (const float **)calloc((size_t)n_layers, sizeof(float *));
         }
+        if (!bert->weights.pre_attn_norm_w || !bert->weights.attn_post_norm_w || !bert->weights.pre_ffn_norm_w ||
+            !bert->weights.post_ffw_norm_w || !bert->weights.ffn_gate_w || !bert->weights.q_norm_w || !bert->weights.k_norm_w) {
+            free(tdescs);
+            return -8;
+        }
+        const int kv_heads = bert->config.n_kv_heads > 0 ? bert->config.n_kv_heads : n_heads;
+        if (bert->config.n_embd_per_layer == 0 && (kv_heads > n_heads || n_heads % kv_heads != 0)) {
+            fprintf(stderr, "eif_bert: gemma-embedding bad head layout (%d heads, %d KV heads)\n", n_heads, kv_heads);
+            free(tdescs);
+            return -9;
+        }
         for (int l = 0; l < n_layers; l++) {
             snprintf(tname, sizeof(tname), "blk.%d.attn_norm.weight", l);
             bert->weights.pre_attn_norm_w[l] = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, tname, NULL);
@@ -776,6 +895,12 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             bert->weights.k_norm_w[l] = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, tname, NULL);
             snprintf(tname, sizeof(tname), "blk.%d.ffn_gate.weight", l);
             bert->weights.ffn_gate_w[l] = find_gguf_tensor(tdescs, (int)n_tensors, data_start, tname, NULL);
+            if (!bert->weights.ffn_gate_w[l] ||
+                (bert->config.n_embd_per_layer > 0 && (!bert->weights.q_norm_w[l] || !bert->weights.k_norm_w[l]))) {
+                fprintf(stderr, "eif_bert: gemma-embedding layer %d lacks its ffn_gate or Q/K norm weights\n", l);
+                free(tdescs);
+                return -9;
+            }
         }
         bert->weights.output_norm_w = (const float *)find_gguf_tensor(tdescs, (int)n_tensors, data_start, "output_norm.weight", NULL);
         /* Q/K RoPE norms carry no bias in this family */
@@ -812,7 +937,7 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
                 }
                 /* llama.cpp asserts dense_2_feat_in == n_embd and dense_3_feat_out == n_embd; a different
                  * shape would make the GEMM read past the tensor. Q8_0 rows are whole 32-blocks. */
-                if (nd2 != 2 || nd3 != 2 || n2[0] != dim || dd <= 0 || n3[0] != dd || n3[1] != dim ||
+                if (nd2 != 2 || nd3 != 2 || n2[0] != dim || dd <= 0 || dd > 1 << 24 || n3[0] != dd || n3[1] != dim ||
                     (want == 8u && (dd % 32) != 0) || bert->config.n_embd_per_layer > 0) {
                     fprintf(stderr, "eif_bert: gemma-embedding dense head has the wrong shape: dense_2 [%lld x %lld], "
                                     "dense_3 [%lld x %lld], expected [%d x N] and [N x %d]\n",
@@ -866,7 +991,8 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
                 }
                 int hd = (int)(q_rows / (uint64_t)n_heads);
                 int nkv = hd > 0 ? (int)(k_rows / (uint64_t)hd) : 0;
-                if (hd <= 0 || nkv <= 0 || n_heads % nkv != 0) {
+                if (hd <= 0 || hd > dim_m || nkv <= 0 || n_heads % nkv != 0 || nkv * hd > dim_m ||
+                    (bert->config.qtype == 2 && n_heads * hd % 32 != 0)) {
                     fprintf(stderr, "eif_bert: gemma-embedding2 bad head layout in layer %d (q_rows=%llu k_rows=%llu heads=%d)\n",
                             l, (unsigned long long)q_rows, (unsigned long long)k_rows, n_heads);
                     free(tdescs);
@@ -904,7 +1030,7 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             uint64_t plm_ne0 = 0, plm_ne1 = 0;
             const void *plm = find_gguf_tensor_dims(tdescs, (int)n_tensors, data_start,
                                                     "per_layer_model_proj.weight", &plm_type, &plm_ne0, &plm_ne1);
-            if (!plm || plm_ne0 != (uint64_t)dim_m) {
+            if (!plm || plm_ne0 != (uint64_t)dim_m || plm_ne1 < (uint64_t)dim_m * (uint64_t)n_layers) {
                 fprintf(stderr, "eif_bert: gemma-embedding2 requires per_layer_model_proj [%d rows x %d*n_layers]\n",
                         dim_m, dim_m);
                 free(tdescs);
@@ -954,12 +1080,40 @@ static int eif_bert_load_gguf(eif_bert_t *bert, const uint8_t *addr, size_t file
             }
         }
     }
+    int size_rc = bert_check_tensor_sizes(bert, tdescs, n_tensors);
     free(tdescs);
+    if (size_rc != 0) return size_rc;
 
     return bert_setup_vocab_and_scratch(bert);
 }
 
 /* 2. EIFM Binary Loader */
+
+/* The sections of the file, one after the other, each padded to 64 bytes. */
+typedef struct { const uint8_t *base; size_t size, pos; bool truncated; } eifm_reader_t;
+
+static const void *eifm_section(eifm_reader_t *r, size_t bytes)
+{
+    const void *p = r->base + r->pos;
+    if (bytes > r->size - r->pos) { r->truncated = true; return p; }
+    const size_t padded = align64(bytes);
+    r->pos += padded < r->size - r->pos ? padded : r->size - r->pos; /* the last one may lack its padding */
+    return p;
+}
+
+/* A weight matrix, for INT8 followed by one scale per 32 columns. */
+static const void *eifm_matrix(eifm_reader_t *r, int rows, int cols, int qtype, const float **scales)
+{
+    const void *w = eifm_section(r, (size_t)rows * (size_t)cols * (qtype == 1 ? 1 : sizeof(float)));
+    if (qtype == 1) *scales = (const float *)eifm_section(r, (size_t)rows * (size_t)(cols / 32) * sizeof(float));
+    return w;
+}
+
+static const float *eifm_vector(eifm_reader_t *r, int n)
+{
+    return (const float *)eifm_section(r, (size_t)n * sizeof(float));
+}
+
 static int eif_bert_load_eifm(eif_bert_t *bert, const uint8_t *addr, size_t file_sz)
 {
     const uint32_t *h32 = (const uint32_t *)addr;
@@ -976,118 +1130,70 @@ static int eif_bert_load_eifm(eif_bert_t *bert, const uint8_t *addr, size_t file
     int dim = bert->config.dim;
     int inter_dim = bert->config.intermediate_dim;
     int n_layers = bert->config.n_layers;
-    int vocab_size = bert->config.vocab_size;
     int qtype = bert->config.qtype;
-    int blocks_dim = dim / 32;
-    int blocks_inter = inter_dim / 32;
-
-    const uint8_t *ptr = addr + 64;
-    #define ADVANCE_PTR(p, bytes) do { p += align64(bytes); } while(0)
-
-    bert->weights.token_emb = ptr;
-    size_t token_emb_bytes = (qtype == 1) ? ((size_t)vocab_size * dim) : ((size_t)vocab_size * dim * sizeof(float));
-    ADVANCE_PTR(ptr, token_emb_bytes);
-
-    if (qtype == 1) {
-        bert->weights.token_emb_scales = (const float *)ptr;
-        ADVANCE_PTR(ptr, (size_t)vocab_size * blocks_dim * sizeof(float));
+    if (!bert_config_plausible(&bert->config) || bert->config.vocab_size <= 0 || (qtype != 0 && qtype != 1) ||
+        !bert_blocks_whole(&bert->config)) {
+        fprintf(stderr, "eif_bert: implausible model configuration (dim %d, ffn %d, layers %d, heads %d, context %d, vocabulary %d, type %d)\n",
+                dim, inter_dim, n_layers, bert->config.n_heads, bert->config.max_seq_len, bert->config.vocab_size, qtype);
+        return -6;
     }
 
-    bert->weights.pos_emb = (const float *)ptr;
+    eifm_reader_t r = {addr, file_sz, 64, false};
+    bert->weights.token_emb = eifm_matrix(&r, bert->config.vocab_size, dim, qtype, &bert->weights.token_emb_scales);
+    bert->weights.pos_emb = (const float *)eifm_section(&r, (size_t)bert->config.max_seq_len * (size_t)dim * sizeof(float));
     bert->weights.pos_emb_allocated = false;
-    ADVANCE_PTR(ptr, (size_t)bert->config.max_seq_len * dim * sizeof(float));
-
-    bert->weights.type_emb = (const float *)ptr;
+    bert->weights.type_emb = eifm_vector(&r, 2 * dim);
     bert->weights.type_rows = 2;
-    ADVANCE_PTR(ptr, (size_t)2 * dim * sizeof(float));
+    bert->weights.emb_norm_w = eifm_vector(&r, dim);
+    bert->weights.emb_norm_b = eifm_vector(&r, dim);
 
-    bert->weights.emb_norm_w = (const float *)ptr;
-    ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-    bert->weights.emb_norm_b = (const float *)ptr;
-    ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-    size_t arr_sz = (size_t)n_layers * sizeof(void *);
-    bert->weights.q_w            = (const void **)malloc(arr_sz);
-    bert->weights.q_w_scales     = (const float **)malloc(arr_sz);
-    bert->weights.q_b            = (const float **)malloc(arr_sz);
-    bert->weights.k_w            = (const void **)malloc(arr_sz);
-    bert->weights.k_w_scales     = (const float **)malloc(arr_sz);
-    bert->weights.k_b            = (const float **)malloc(arr_sz);
-    bert->weights.v_w            = (const void **)malloc(arr_sz);
-    bert->weights.v_w_scales     = (const float **)malloc(arr_sz);
-    bert->weights.v_b            = (const float **)malloc(arr_sz);
-    bert->weights.out_w          = (const void **)malloc(arr_sz);
-    bert->weights.out_w_scales   = (const float **)malloc(arr_sz);
-    bert->weights.out_b          = (const float **)malloc(arr_sz);
-    bert->weights.att_norm_w     = (const float **)malloc(arr_sz);
-    bert->weights.att_norm_b     = (const float **)malloc(arr_sz);
-    bert->weights.ffn_up_w       = (const void **)malloc(arr_sz);
-    bert->weights.ffn_up_w_scales = (const float **)malloc(arr_sz);
-    bert->weights.ffn_up_b       = (const float **)malloc(arr_sz);
-    bert->weights.ffn_down_w     = (const void **)malloc(arr_sz);
-    bert->weights.ffn_down_w_scales = (const float **)malloc(arr_sz);
-    bert->weights.ffn_down_b     = (const float **)malloc(arr_sz);
-    bert->weights.ffn_norm_w     = (const float **)malloc(arr_sz);
-    bert->weights.ffn_norm_b     = (const float **)malloc(arr_sz);
-    bert->weights.att_norm2_w    = bert->weights.att_norm2_b = NULL;
-
-    size_t lin_dim_bytes = (qtype == 1) ? ((size_t)dim * dim) : ((size_t)dim * dim * sizeof(float));
-    size_t lin_dim_scales_bytes = (size_t)dim * blocks_dim * sizeof(float);
-    size_t up_bytes = (qtype == 1) ? ((size_t)inter_dim * dim) : ((size_t)inter_dim * dim * sizeof(float));
-    size_t up_scales_bytes = (size_t)inter_dim * blocks_dim * sizeof(float);
-    size_t down_bytes = (qtype == 1) ? ((size_t)dim * inter_dim) : ((size_t)dim * inter_dim * sizeof(float));
-    size_t down_scales_bytes = (size_t)dim * blocks_inter * sizeof(float);
-
+    if (bert_alloc_layer_arrays(bert, true) != 0) return -8;
     for (int l = 0; l < n_layers; l++) {
-        bert->weights.q_w[l] = ptr; ADVANCE_PTR(ptr, lin_dim_bytes);
-        if (qtype == 1) { bert->weights.q_w_scales[l] = (const float *)ptr; ADVANCE_PTR(ptr, lin_dim_scales_bytes); }
-        bert->weights.q_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-        bert->weights.k_w[l] = ptr; ADVANCE_PTR(ptr, lin_dim_bytes);
-        if (qtype == 1) { bert->weights.k_w_scales[l] = (const float *)ptr; ADVANCE_PTR(ptr, lin_dim_scales_bytes); }
-        bert->weights.k_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-        bert->weights.v_w[l] = ptr; ADVANCE_PTR(ptr, lin_dim_bytes);
-        if (qtype == 1) { bert->weights.v_w_scales[l] = (const float *)ptr; ADVANCE_PTR(ptr, lin_dim_scales_bytes); }
-        bert->weights.v_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-        bert->weights.out_w[l] = ptr; ADVANCE_PTR(ptr, lin_dim_bytes);
-        if (qtype == 1) { bert->weights.out_w_scales[l] = (const float *)ptr; ADVANCE_PTR(ptr, lin_dim_scales_bytes); }
-        bert->weights.out_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-        bert->weights.att_norm_w[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-        bert->weights.att_norm_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-        bert->weights.ffn_up_w[l] = ptr; ADVANCE_PTR(ptr, up_bytes);
-        if (qtype == 1) { bert->weights.ffn_up_w_scales[l] = (const float *)ptr; ADVANCE_PTR(ptr, up_scales_bytes); }
-        bert->weights.ffn_up_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)inter_dim * sizeof(float));
-
-        bert->weights.ffn_down_w[l] = ptr; ADVANCE_PTR(ptr, down_bytes);
-        if (qtype == 1) { bert->weights.ffn_down_w_scales[l] = (const float *)ptr; ADVANCE_PTR(ptr, down_scales_bytes); }
-        bert->weights.ffn_down_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-
-        bert->weights.ffn_norm_w[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
-        bert->weights.ffn_norm_b[l] = (const float *)ptr; ADVANCE_PTR(ptr, (size_t)dim * sizeof(float));
+        bert->weights.q_w[l] = eifm_matrix(&r, dim, dim, qtype, &bert->weights.q_w_scales[l]);
+        bert->weights.q_b[l] = eifm_vector(&r, dim);
+        bert->weights.k_w[l] = eifm_matrix(&r, dim, dim, qtype, &bert->weights.k_w_scales[l]);
+        bert->weights.k_b[l] = eifm_vector(&r, dim);
+        bert->weights.v_w[l] = eifm_matrix(&r, dim, dim, qtype, &bert->weights.v_w_scales[l]);
+        bert->weights.v_b[l] = eifm_vector(&r, dim);
+        bert->weights.out_w[l] = eifm_matrix(&r, dim, dim, qtype, &bert->weights.out_w_scales[l]);
+        bert->weights.out_b[l] = eifm_vector(&r, dim);
+        bert->weights.att_norm_w[l] = eifm_vector(&r, dim);
+        bert->weights.att_norm_b[l] = eifm_vector(&r, dim);
+        bert->weights.ffn_up_w[l] = eifm_matrix(&r, inter_dim, dim, qtype, &bert->weights.ffn_up_w_scales[l]);
+        bert->weights.ffn_up_b[l] = eifm_vector(&r, inter_dim);
+        bert->weights.ffn_down_w[l] = eifm_matrix(&r, dim, inter_dim, qtype, &bert->weights.ffn_down_w_scales[l]);
+        bert->weights.ffn_down_b[l] = eifm_vector(&r, dim);
+        bert->weights.ffn_norm_w[l] = eifm_vector(&r, dim);
+        bert->weights.ffn_norm_b[l] = eifm_vector(&r, dim);
+    }
+    if (r.truncated) {
+        fprintf(stderr, "eif_bert: the file is shorter than its configuration says; the model is incomplete\n");
+        return -6;
     }
 
     /* Vocabulary Table */
-    if (ptr < addr + file_sz) {
-        uint32_t n_tok = *(const uint32_t *)ptr;
+    const uint8_t *ptr = addr + r.pos, *end = addr + file_sz;
+    if (ptr < end) {
+        if (end - ptr < 4) return -6;
+        uint32_t n_tok;
+        memcpy(&n_tok, ptr, 4);
         ptr += 4;
-        bert->vocab.vocab_size = (int)n_tok;
-        bert->vocab.tokens = (char **)calloc((size_t)n_tok, sizeof(char *));
+        if (n_tok > (size_t)(end - ptr) / 2 || n_tok > INT32_MAX / 4) return -6;
+        bert->vocab.tokens = (char **)calloc((size_t)n_tok + 1, sizeof(char *));
         if (!bert->vocab.tokens) return -8;
+        bert->vocab.vocab_size = (int)n_tok;
         bert->vocab.cls_id = 101;
         bert->vocab.sep_id = 102;
         bert->vocab.unk_id = 100;
         bert->vocab.pad_id = 0;
 
-        for (uint32_t t = 0; t < n_tok && ptr + 2 <= addr + file_sz; t++) {
-            uint16_t tlen = *(const uint16_t *)ptr;
+        for (uint32_t t = 0; t < n_tok; t++) {
+            uint16_t tlen;
+            if (end - ptr < 2) return -6;
+            memcpy(&tlen, ptr, 2);
             ptr += 2;
-            if ((size_t)(addr + file_sz - ptr) < tlen) break;
-            bert->vocab.tokens[t] = (char *)malloc(tlen + 1);
+            if ((size_t)(end - ptr) < tlen) return -6;
+            bert->vocab.tokens[t] = (char *)malloc((size_t)tlen + 1);
             if (!bert->vocab.tokens[t]) return -8;
             memcpy(bert->vocab.tokens[t], ptr, tlen);
             bert->vocab.tokens[t][tlen] = '\0';
@@ -1307,6 +1413,7 @@ void eif_bert_free(eif_bert_t *bert)
  * bert->scratch_seq_x [T x dim]. Shared by embedding (pooling) and ranking (CLS head). */
 static int bert_forward(eif_bert_t *bert, const int32_t *tokens, const uint8_t *type_ids, int T)
 {
+    if (!bert_tokens_valid(bert, tokens, T)) return -1;
     if (bert->config.arch_modern) return eif_bert_forward_modern(bert, tokens, T);
     int dim = bert->config.dim;
     int inter_dim = bert->config.intermediate_dim;

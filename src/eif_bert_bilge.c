@@ -450,7 +450,7 @@ static void bilge_nq_linear(float *Y, const float *X, int T, const bilge_nq_lin_
 
     #pragma omp parallel
     {
-        int8_t wbuf[2][8192];
+        int8_t wbuf[2][BILGE_MAX_ROW];
 
         #pragma omp for schedule(static)
         for (int t = 0; t < T; t++) {
@@ -684,6 +684,13 @@ static void bilge_linear(eif_bilge_model_t *m, float *Y, const float *X, int T,
     }
 }
 
+/* A norm vector of the hidden width, NULL when it is absent or too short. */
+static const float *bilge_norm(const gguf_tensor_desc_t *tdescs, int n_tensors, const uint8_t *data_start, const char *name, int dim)
+{
+    const gguf_tensor_desc_t *t = gguf_find_desc(tdescs, (uint64_t)n_tensors, name);
+    return t && bert_tensor_covers(t, GGUF_TYPE_F32, (uint64_t)dim) ? (const float *)(data_start + t->offset) : NULL;
+}
+
 int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_tensors, const uint8_t *data_start)
 {
     int dim = bert->config.dim;
@@ -696,8 +703,9 @@ int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_ten
         return -10;
     }
     int head_dim = dim / n_heads;
-    if (head_dim != 64 || bert->config.qtype != 0) {
-        /* qtype is set later; this function owns the weight type check */
+    if (head_dim > 2 * (int)(sizeof(((eif_bilge_model_t *)0)->inv_freq) / sizeof(float)) || n_kv > n_heads || n_heads % n_kv != 0) {
+        fprintf(stderr, "eif_bilge: unsupported head layout (heads=%d kv=%d head dim=%d)\n", n_heads, n_kv, head_dim);
+        return -10;
     }
     bilge_init_signs();
     eif_bilge_model_t *m = (eif_bilge_model_t *)calloc(1, sizeof(*m));
@@ -706,15 +714,15 @@ int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_ten
     m->n_heads = n_heads; m->n_kv = n_kv; m->head_dim = head_dim;
 
     char name[128];
-    m->out_norm = (const float *)find_gguf_tensor(tdescs, n_tensors, data_start, "output_norm.weight", NULL);
-    if (!m->out_norm) { fprintf(stderr, "eif_bilge: missing output_norm.weight\n"); free(m); return -10; }
+    m->out_norm = bilge_norm(tdescs, n_tensors, data_start, "output_norm.weight", dim);
+    if (!m->out_norm) { fprintf(stderr, "eif_bilge: missing or short output_norm.weight\n"); free(m); return -10; }
     for (int l = 0; l < n_layers; l++) {
         snprintf(name, sizeof(name), "blk.%d.attn_norm.weight", l);
-        m->attn_norm[l] = (const float *)find_gguf_tensor(tdescs, n_tensors, data_start, name, NULL);
+        m->attn_norm[l] = bilge_norm(tdescs, n_tensors, data_start, name, dim);
         snprintf(name, sizeof(name), "blk.%d.ffn_norm.weight", l);
-        m->ffn_norm[l] = (const float *)find_gguf_tensor(tdescs, n_tensors, data_start, name, NULL);
+        m->ffn_norm[l] = bilge_norm(tdescs, n_tensors, data_start, name, dim);
         if (!m->attn_norm[l] || !m->ffn_norm[l]) {
-            fprintf(stderr, "eif_bilge: missing norm weights in layer %d\n", l);
+            fprintf(stderr, "eif_bilge: missing or short norm weights in layer %d\n", l);
             free(m); return -10;
         }
     }
@@ -726,7 +734,8 @@ int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_ten
         uint32_t st = 0, mt = 0; uint64_t s0 = 0, s1 = 0, m0 = 0, m1 = 0;
         const void *sc = find_gguf_tensor_dims(tdescs, n_tensors, data_start, "token_embd.q4_scale", &st, &s0, &s1);
         const void *mn = find_gguf_tensor_dims(tdescs, n_tensors, data_start, "token_embd.q4_min", &mt, &m0, &m1);
-        if (!sc || !mn || st != 0 || mt != 0 || (int)e0 * 4 != dim / 2) {
+        if (!sc || !mn || st != 0 || mt != 0 || et != 0 || dim % 128 != 0 || e0 * 4 != (uint64_t)dim / 2 ||
+            s0 * s1 < e1 * (uint64_t)(dim / 128) || m0 * m1 < e1 * (uint64_t)(dim / 128)) {
             fprintf(stderr, "eif_bilge: malformed q4 embedding tensors\n");
             free(m); return -10;
         }
@@ -735,13 +744,20 @@ int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_ten
         m->emb_min = (const float *)mn;
     } else {
         e = find_gguf_tensor_dims(tdescs, n_tensors, data_start, "token_embd.weight", &et, &e0, &e1);
-        if (!e || (et != 0 && et != 8)) {
+        if (!e || (et != 0 && et != 8) || e0 != (uint64_t)dim || (et == 8 && dim % 32 != 0)) {
             fprintf(stderr, "eif_bilge: missing or unsupported token embedding (type %u)\n", et);
             free(m); return -10;
         }
         m->emb_mode = (et == 8) ? 2 : 0;
         m->emb_data = e;
     }
+    if (e1 == 0 || e1 > INT32_MAX) { fprintf(stderr, "eif_bilge: the token embedding is empty\n"); free(m); return -10; }
+    bert->config.vocab_size = (int)e1; /* rows of the table: bounds the token ids */
+
+    /* columns and rows of attn_q, attn_k, attn_v, attn_output, ffn_gate, ffn_up, ffn_down */
+    const int kv_dim = n_kv * head_dim;
+    const int cols[7] = {dim, dim, dim, dim, dim, dim, inter_dim};
+    const int rows[7] = {dim, kv_dim, kv_dim, dim, inter_dim, inter_dim, dim};
 
     /* dense or NanoQuant linears? */
     snprintf(name, sizeof(name), "blk.0.attn_q.V");
@@ -764,6 +780,11 @@ int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_ten
                 const void *op = find_gguf_tensor_dims(tdescs, n_tensors, data_start, name, &ot, &oe0, NULL);
                 if (!vp || !up || !pp || !op || vt != 0 || ut != 0 || pt != 0 || ot != 0) {
                     fprintf(stderr, "eif_bilge: missing NanoQuant tensors for layer %d %s\n", l, suf[k]);
+                    free(m); return -10;
+                }
+                if (pe0 != (uint64_t)cols[k] || ue1 != (uint64_t)rows[k] || pe0 > BILGE_MAX_ROW || ne1 == 0 || ne1 > BILGE_MAX_ROW ||
+                    ne0 > BILGE_MAX_ROW || ue0 > BILGE_MAX_ROW || oe0 != ue1) {
+                    fprintf(stderr, "eif_bilge: NanoQuant tensors of layer %d %s do not fit the model\n", l, suf[k]);
                     free(m); return -10;
                 }
                 bilge_nq_lin_t *L = &dst[k][l];
@@ -794,6 +815,11 @@ int eif_bilge_bind(eif_bert_t *bert, const gguf_tensor_desc_t *tdescs, int n_ten
                 const void *p = find_gguf_tensor(tdescs, n_tensors, data_start, name, &t);
                 if (!p || (t != 0 && t != 8)) {
                     fprintf(stderr, "eif_bilge: missing/unsupported weight blk.%d.%s.weight (type %u)\n", l, suf[k], t);
+                    free(m); return -10;
+                }
+                if (!bert_tensor_covers(gguf_find_desc(tdescs, (uint64_t)n_tensors, name), t, (uint64_t)cols[k] * (uint64_t)rows[k]) ||
+                    (t == 8 && cols[k] % 32 != 0)) {
+                    fprintf(stderr, "eif_bilge: %s is smaller than the model configuration needs\n", name);
                     free(m); return -10;
                 }
                 int qt = (t == 8) ? 2 : 0;
@@ -906,7 +932,8 @@ int eif_bilge_embed(eif_bert_t *bert, const char *text, float *out_embedding)
     float *GATE = H + (size_t)T * inter;
     float *PROJ = bert->scratch_proj;
 
-    eif_bilge_embed_tokens_cpu(m, tokens, T, bert->vocab.vocab_size, X);
+    int known = bert->vocab.vocab_size < bert->config.vocab_size ? bert->vocab.vocab_size : bert->config.vocab_size;
+    eif_bilge_embed_tokens_cpu(m, tokens, T, known, X);
     free(tokens);
 
     int max_in = dim > inter ? dim : inter;
@@ -914,7 +941,8 @@ int eif_bilge_embed(eif_bert_t *bert, const char *text, float *out_embedding)
     if (m->nq) {
         const bilge_nq_lin_t *all[7] = {m->nq_q, m->nq_k, m->nq_v, m->nq_o, m->nq_gate, m->nq_up, m->nq_down};
         for (int k = 0; k < 7; k++)
-            if (all[k][0].rank > max_rank) max_rank = all[k][0].rank;
+            for (int l = 0; l < n_layers; l++)
+                if (all[k][l].rank > max_rank) max_rank = all[k][l].rank;
     }
     uint8_t *Q1 = m->nq ? (uint8_t *)malloc((size_t)T * (size_t)max_in) : NULL;
     uint8_t *Q2 = m->nq ? (uint8_t *)malloc((size_t)T * (size_t)max_rank) : NULL;
